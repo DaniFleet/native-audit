@@ -1,0 +1,221 @@
+# native-audit — SPEC
+
+Product: **native-audit** (working title).
+Provenance: the design started as a review of upstream `usestrix/strix`. No upstream code was copied.
+That project is design reference only — do not publish under the Strix name.
+
+Status: spec only. No code yet. Build order in §7, lab rules in §8, open decisions in §9.
+
+A Docker-free grey-box security audit agent. It drives tools and a browser that are already installed
+on the host, tests each candidate finding against evidence in code or live responses, and writes a
+patch-ready report plus SARIF. Install target is ~15 MB (design target, not measured).
+
+## 1. Size and speed philosophy
+
+```
+traditional stack:  Docker image (~3.5 GB) + litellm (~204 MB) ≈ 3.7 GB
+native-audit:       Python core (~15 MB target) + host tools (0) + user's browser via CDP (0)
+```
+
+Three consequences:
+- No `litellm`: one small `httpx` client instead.
+- No bundled browser: connect to the user's Chromium/Chrome/Brave over CDP.
+- No duplicate security tools: detect what `$PATH` already has, use that, skip the rest.
+
+## 2. Dependencies
+
+Four packages only, chosen to keep the install small and the PyPI surface narrow:
+
+| Package | Approx. size | Purpose |
+| :--- | :--- | :--- |
+| `httpx` | ~2.5 MB | LLM API calls (Ollama, OpenAI-compatible, Claude) + HTTP header probes |
+| `pydantic` | ~4.0 MB | Strict JSON schemas for findings, coverage and agent outputs |
+| `typer` + `rich` | ~4.5 MB | CLI commands (`init`, `doctor`, `scan`, `resume`) + live terminal tables |
+| `websockets` | ~0.5 MB | Chrome DevTools Protocol (CDP) bridge |
+
+Sizes are estimates from the blueprint, not measured in this repo. Startup latency is a target, not a
+measured number.
+
+## 3. System architecture
+
+```text
+ ┌───────────────────────────────────────────────────────────────────────────┐
+ │                         CLI ENTRY (typer + rich)                          │
+ │           native-audit scan --repo ./app --url http://localhost:3000      │
+ └─────────────────────────────────────┬─────────────────────────────────────┘
+                                       │
+                                       ▼
+ ┌───────────────────┐       ┌───────────────────┐       ┌───────────────────┐
+ │   HostRegistry    │       │    ScopeGuard     │       │  SessionManager   │
+ │ (shutil.which)    │       │  (Strict Target   │       │ (JWT / Cookies /  │
+ │ Detects nmap,     │       │   Allowlist Lock) │       │  HAR Route Import)│
+ │ httpx, semgrep,   │       └─────────┬─────────┘       └─────────┬─────────┘
+ │ chromium, etc.    │                 │                           │
+ └─────────┬─────────┘                 │                           │
+           └───────────────────────────┼───────────────────────────┘
+                                       ▼
+ ┌───────────────────────────────────────────────────────────────────────────┐
+ │                     GREY-BOX ORCHESTRATOR (Parallel Loop)                 │
+ │                                                                           │
+ │   ┌──────────────────┐         ┌──────────────────┐                       │
+ │   │  Hunter Workers  │────────►│ Skeptic Verifier │──► [Kills Fake Bugs]  │
+ │   │ (Code + Live UI) │         │ (Proof Checker)  │                       │
+ │   └────────┬─────────┘         └────────┬─────────┘                       │
+ │            │                            │                                 │
+ │            ▼                            ▼                                 │
+ │     [ Raw LeanLLM ]             [ AuditLedger ]                           │
+ │     (httpx / Ollama)            (.audit/coverage.json & findings.json)    │
+ └────────────┬──────────────────────────────────────────────────────────────┘
+              │
+              ▼
+ ┌───────────────────┐       ┌───────────────────┐
+ │     HumanGate     │──────►│   SafeExecutor    │──► Runs Native Host Tools
+ │   ("[y/N] Run?")  │       │ (shell=False +    │    & Existing Browser CDP
+ └───────────────────┘       │  Output Truncator)│
+                             └───────────────────┘
+                                       │
+                                       ▼
+                     ┌───────────────────────────────────┐
+                     │       REPORTERS & OUTPUTS         │
+                     │ • .audit/REPORT.md (Fix Patches)  │
+                     │ • .audit/results.sarif (GitHub CI)│
+                     └───────────────────────────────────┘
+```
+
+## 4. Module specifications
+
+### A. `registry.py` — host environment detector
+
+* Scans `$PATH` on startup with `shutil.which()`.
+* Audit/surface tools: `nmap`, `httpx`, `semgrep`, `trivy`, `curl`, `jq`, `git`.
+* Browser binaries: `chromium`, `google-chrome`, `brave`.
+* Builds a `CapabilityProfile`. A missing tool is skipped; the run adapts to what is present.
+
+### B. `llm.py` — LLM router and token guard
+
+* Small `httpx` wrapper supporting:
+  * Local Ollama (`http://localhost:11434/v1/chat/completions`) — default target.
+  * OpenAI-compatible endpoints (`/v1/chat/completions`): OpenAI, OpenRouter, Groq, DeepSeek.
+  * Anthropic Claude (`/v1/messages`).
+* Token guard: track input/output tokens from response metadata each turn. On `--max-cost` or
+  `--max-turns`, hard-stop and save session state.
+
+### C. `scope_guard.py` and `executor.py` — safety and execution
+
+* Scope lock: reject any action targeting a domain/IP outside the `--url` allowlist or a path outside
+  `--repo`.
+* No shell injection: every CLI call is `subprocess.run(args_list, shell=False, timeout=60)`.
+* HumanGate: print active network commands in yellow and wait for `[y/N]`. Config may pre-approve only
+  statically declared read-only local commands.
+* Log truncator: save full raw stdout to `.audit/logs/<tool>_<timestamp>.log`, trim noise, send only
+  high-signal summaries to the LLM.
+
+### D. `browser_bridge.py` and `session.py` — SPA and auth awareness
+
+* CDP bridge over `websockets` to a local browser started with `--remote-debugging-port=9222`. Reads
+  rendered React/Vue DOM, extracts client-side routes, checks CSP/CORS/cookie flags. No Playwright.
+* Session manager: accepts `--auth-header "Authorization: Bearer ..."`, `--cookies cookies.json`, or
+  imports a `.har` traffic file, so authenticated endpoints are not skipped.
+
+### E. `orchestrator.py` and `verifier.py` — hunter and skeptic
+
+1. Static route extraction: with `--repo`, map route files, middleware and config first, so every
+   endpoint is known before probing.
+2. Hunter phase: parallel checks across discovered endpoints and code paths for misconfiguration,
+   missing auth middleware, insecure defaults, logic weaknesses.
+3. Skeptic phase: a second adversarial prompt tries to *disprove* each candidate by checking actual
+   middleware/sanitization in code or live header/status evidence. Only evidence-backed findings
+   survive.
+
+### F. `ledger.py` and `reporters/` — resumable memory and CI output
+
+* Resumable state in `.audit/`:
+  * `scope.json` — target, active tools, auth config.
+  * `coverage.json` — files/endpoints checked vs. pending; supports `native-audit resume` after
+    `Ctrl+C`.
+  * `findings.json` — validated Pydantic objects.
+* Outputs:
+  * `REPORT.md` — summary, severity, evidence, root cause, and a ready-to-apply code/config fix.
+  * `results.sarif` — SARIF v2.1.0, so results can feed a GitHub Actions security tab.
+
+## 5. Repository structure
+
+```text
+native-audit/
+├── pyproject.toml
+├── README.md
+├── src/
+│   └── native_audit/
+│       ├── __init__.py
+│       ├── cli.py              # Commands: init, doctor, scan, resume
+│       ├── config.py           # Loads audit.toml & .env
+│       ├── llm.py              # httpx LLM client + token tracker
+│       ├── registry.py         # shutil.which() tool & browser detector
+│       ├── scope_guard.py      # Allowlist & command sanitizer
+│       ├── executor.py         # Safe subprocess runner + HumanGate + truncator
+│       ├── browser_bridge.py   # CDP websocket client for local Chromium/Brave
+│       ├── session.py          # Auth cookies/headers + HAR parser
+│       ├── ledger.py           # Pydantic models & .audit/ state persistence
+│       ├── orchestrator.py     # Grey-box Hunter loop
+│       ├── verifier.py         # Adversarial Skeptic filter
+│       ├── prompts.py          # Hunter & Skeptic system prompts
+│       └── reporters/
+│           ├── markdown.py     # Generates REPORT.md with code patches
+│           └── sarif.py        # Generates CI/CD SARIF JSON
+└── tests/
+    ├── test_scope_guard.py
+    └── test_registry.py
+```
+
+## 6. CLI
+
+```bash
+uv tool install native-audit   # or pipx install native-audit
+
+native-audit doctor            # what the host already has
+# [✓] nmap  [✓] httpx  [✓] semgrep  [✓] chromium  [✗] trivy (optional)
+
+native-audit init              # short setup wizard: LLM target, allowlist, limits
+
+native-audit scan --repo ./my-api --url http://localhost:3000 --max-cost 1.00
+
+native-audit resume            # continue an interrupted run from .audit/
+```
+
+`init` writes `audit.toml`; secrets stay in `.env` or the environment, never in the tracked config.
+
+## 7. Build order (4 sprints)
+
+Each sprint must work standalone before the next starts.
+
+1. **Foundation:** `pyproject.toml`, `registry.py`, `cli.py` (`doctor`), `llm.py` talking to local
+   Ollama.
+2. **Safety and memory:** `scope_guard.py`, `executor.py` (HumanGate, log truncation), `ledger.py`
+   (Pydantic schemas).
+3. **The brain:** `orchestrator.py` (hunter), `verifier.py` (skeptic), `reporters/markdown.py`. First
+   audit runs against a purpose-built local target from §9.
+4. **Polish:** `browser_bridge.py` (CDP), `session.py` (HAR/JWT), `reporters/sarif.py`. Name finalised
+   before publish.
+
+## 8. Scope and lab rules
+
+Copied from `NOW.md`; that file stays authoritative while the lab is in the incubator.
+
+- Targets: only what the user names — `--repo` (read-only) and hosts in the explicit `--url`
+  allowlist.
+- Out of scope by design: discovery outside the allowlist, brute force, credential reuse,
+  exploitation, persistence. Findings carry proof, never a weapon.
+- First live runs: localhost and our own lab apps. Any real-world host needs Daniel's dated scope
+  line in `NOW.md`, one host per run.
+- No secrets in the repo: cookies, HAR files, tokens and `.env` are gitignored and runtime-only.
+- History stays clean: check before any commit; placeholder values only.
+
+## 9. Open questions
+
+1. **Publish name.** `native-audit` is a working title. Final name decided before Sprint 4. Never
+   published under the Strix name.
+2. **First audit target (Sprint 3).** Purpose-built local vulnerable app, or one of our own repos.
+   Decide before Sprint 3 starts.
+3. **LLM default.** Local Ollama first; a hosted provider is optional and configured per run. Confirm
+   no hosted key is ever the default path.
+4. **SARIF default.** Findings-only. No automatic upload or patch application from CI in v1.

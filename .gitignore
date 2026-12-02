@@ -1,0 +1,11 @@
+.audit/
+.env
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+dist/
+build/
+cookies.json
+*.har
+*.log
