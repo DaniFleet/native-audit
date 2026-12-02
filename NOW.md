@@ -3,10 +3,24 @@
 Index: `native-audit` — lean, Docker-free grey-box security audit agent (Python 3.11+;
 `httpx`, `pydantic`, `typer`+`rich`, `websockets`; host tools found with `shutil.which`).
 
-Status: 🟡 Incubator — spec only. Staged 2026-12-02 from `master-at-arms/research/Strix/plan.md`;
-`SPEC.md`, `README.md`, `.gitignore` written (deck pass 1), no commits, no code.
+Status: 🟡 Incubator — Sprint 1 foundation runs (SPEC §7.1). `pyproject.toml`, `registry.py`,
+`llm.py`, `cli.py doctor`, tests. Tree uncommitted; snapshot commit is Daniel's call.
 
-Next action: Sprint 1 — `pyproject.toml`, `registry.py`, `cli.py doctor`, `llm.py` against local Ollama.
+Next action: Daniel's snapshot commit, then Sprint 2 — `scope_guard.py`, `executor.py`, `ledger.py`.
+
+## What works
+
+- Repo-local `.venv` (Python 3.11.16, gitignored): `python3.11 -m venv .venv && .venv/bin/pip install -e '.[dev]'`.
+- `.venv/bin/native-audit --version` → `native-audit 0.0.1`.
+- `.venv/bin/native-audit doctor` → tool/browser table, LLM endpoint, localhost-only Ollama probe.
+  Exits 0 when Ollama is down and says so; installs nothing.
+- `.venv/bin/pytest -q` → `21 passed` (no network: `httpx.MockTransport`; registry tested against a
+  fake PATH directory, one real-PATH smoke test).
+- Startup, measured 2026-12-02 on this box (`TIMEFORMAT=%R`, five runs, warm): `doctor` 0.29–0.33 s,
+  `--version` 0.13–0.14 s. SPEC §1's `<50 ms` target does not hold: typer+rich alone cost ~0.15 s
+  of import before any command runs.
+- Install weight, measured in a clean venv (runtime deps only): 32 MB site-packages against SPEC's
+  ~15 MB target. `pygments` (9.5 MB, pulled by rich) and `pydantic_core` (5.2 MB) dominate.
 
 ## Scope
 
