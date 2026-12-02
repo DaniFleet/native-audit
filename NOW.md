@@ -1,7 +1,7 @@
 # NOW
 
 Index: `native-audit` — lean, Docker-free grey-box security audit agent (Python 3.11+;
-`httpx`, `pydantic`, `typer`+`rich`, `websockets`; host tools found with `shutil.which`).
+`httpx`, `pydantic`, `websockets`, CLI on argparse; host tools found with `shutil.which`).
 
 Status: 🟡 Incubator — Sprint 1 foundation runs (SPEC §7.1). `pyproject.toml`, `registry.py`,
 `llm.py`, `cli.py doctor`, tests. Tree uncommitted; snapshot commit is Daniel's call.
@@ -16,11 +16,11 @@ Next action: Daniel's snapshot commit, then Sprint 2 — `scope_guard.py`, `exec
   Exits 0 when Ollama is down and says so; installs nothing.
 - `.venv/bin/pytest -q` → `21 passed` (no network: `httpx.MockTransport`; registry tested against a
   fake PATH directory, one real-PATH smoke test).
-- Startup, measured 2026-12-02 on this box (`TIMEFORMAT=%R`, five runs, warm): `doctor` 0.29–0.33 s,
-  `--version` 0.13–0.14 s. SPEC §1's `<50 ms` target does not hold: typer+rich alone cost ~0.15 s
-  of import before any command runs.
-- Install weight, measured in a clean venv (runtime deps only): 32 MB site-packages against SPEC's
-  ~15 MB target. `pygments` (9.5 MB, pulled by rich) and `pydantic_core` (5.2 MB) dominate.
+- Startup, measured 2026-12-02 on this box (Python 3.11.16, load ~5.4, seven warm runs):
+  `--version` ~45 ms CPU (40–56 ms wall; imports only argparse), `doctor` ~340 ms CPU
+  (316–459 ms wall; pays for pydantic, httpx and the Ollama probe).
+- Install weight, clean Python 3.11 venv with runtime deps only: 15.6 MB of files, 17 MB on disk
+  (`du`). pydantic 10.2 MB incl. its core, httpx group 3.7 MB, websockets 1.7 MB.
 
 ## Scope
 

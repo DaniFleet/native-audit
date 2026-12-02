@@ -4,17 +4,18 @@ Product: **native-audit** (working title).
 Provenance: the design started as a review of upstream `usestrix/strix`. No upstream code was copied.
 That project is design reference only — do not publish under the Strix name.
 
-Status: spec only. No code yet. Build order in §7, lab rules in §8, open decisions in §9.
+Status: Sprint 1 foundation runs (SPEC §7.1): registry, LLM client, `doctor`, tests. Build order in §7, lab rules in §8, open decisions in §9.
 
 A Docker-free grey-box security audit agent. It drives tools and a browser that are already installed
 on the host, tests each candidate finding against evidence in code or live responses, and writes a
-patch-ready report plus SARIF. Install target is ~15 MB (design target, not measured).
+patch-ready report plus SARIF. Installed runtime footprint is 15.6 MB of files (17 MB on disk),
+measured in a clean Python 3.11 venv.
 
 ## 1. Size and speed philosophy
 
 ```
 traditional stack:  Docker image (~3.5 GB) + litellm (~204 MB) ≈ 3.7 GB
-native-audit:       Python core (~15 MB target) + host tools (0) + user's browser via CDP (0)
+native-audit:       Python core (15.6 MB measured) + host tools (0) + user's browser via CDP (0)
 ```
 
 Three consequences:
@@ -22,25 +23,30 @@ Three consequences:
 - No bundled browser: connect to the user's Chromium/Chrome/Brave over CDP.
 - No duplicate security tools: detect what `$PATH` already has, use that, skip the rest.
 
+Measured 2026-12-02 on the Arch box (Python 3.11.16, load ~5.4): `native-audit --version`
+takes ~45 ms CPU (40–56 ms wall) and imports only argparse; `native-audit doctor` takes
+~340 ms CPU (316–459 ms wall), paying for pydantic, httpx and the Ollama probe. No blanket
+startup target: the bare CLI is under 50 ms, a full `doctor` run is not.
+
 ## 2. Dependencies
 
-Four packages only, chosen to keep the install small and the PyPI surface narrow:
+Three packages only, chosen to keep the install small and the PyPI surface narrow:
 
 | Package | Approx. size | Purpose |
 | :--- | :--- | :--- |
-| `httpx` | ~2.5 MB | LLM API calls (Ollama, OpenAI-compatible, Claude) + HTTP header probes |
-| `pydantic` | ~4.0 MB | Strict JSON schemas for findings, coverage and agent outputs |
-| `typer` + `rich` | ~4.5 MB | CLI commands (`init`, `doctor`, `scan`, `resume`) + live terminal tables |
-| `websockets` | ~0.5 MB | Chrome DevTools Protocol (CDP) bridge |
+| `httpx` | ~3.7 MB | LLM API calls (Ollama, OpenAI-compatible, Claude) + HTTP header probes |
+| `pydantic` | ~10.2 MB | Strict JSON schemas for findings, coverage and agent outputs |
+| `websockets` | ~1.7 MB | Chrome DevTools Protocol (CDP) bridge |
 
-Sizes are estimates from the blueprint, not measured in this repo. Startup latency is a target, not a
-measured number.
+Sizes are measured from a clean Python 3.11 venv (`pip install httpx pydantic websockets`),
+including transitive dependencies and dist-info: 15.6 MB of files, 17 MB on disk. The CLI is
+argparse, so `typer`, `rich`, `click` and `pygments` are absent.
 
 ## 3. System architecture
 
 ```text
  ┌───────────────────────────────────────────────────────────────────────────┐
- │                         CLI ENTRY (typer + rich)                          │
+ │                         CLI ENTRY (argparse)                              │
  │           native-audit scan --repo ./app --url http://localhost:3000      │
  └─────────────────────────────────────┬─────────────────────────────────────┘
                                        │

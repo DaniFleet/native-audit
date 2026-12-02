@@ -1,83 +1,94 @@
-"""CLI entry point. Only commands that work are registered."""
+"""CLI entry point. argparse only: no colour, table or completion library.
+
+``--version`` imports nothing beyond argparse; ``doctor`` pulls in the registry and
+LLM client lazily so the cheap path stays cheap.
+"""
 
 from __future__ import annotations
 
-import typer
-from rich.console import Console
-from rich.table import Table
+import argparse
+import sys
 
 from . import __version__
 
-console = Console()
-app = typer.Typer(
-    add_completion=False,
-    no_args_is_help=True,
-    help="Docker-free grey-box security audit agent: use the tools already on your host.",
-)
+DESCRIPTION = "Docker-free grey-box security audit agent: use the tools already on your host."
 
 
-def _version_callback(value: bool) -> None:
-    if value:
-        console.print(f"native-audit {__version__}")
-        raise typer.Exit()
+def _version() -> str:
+    return f"native-audit {__version__}"
 
 
-@app.callback()
-def root(
-    version: bool = typer.Option(
-        False, "--version", callback=_version_callback, is_eager=True, help="Show version and exit."
-    ),
-) -> None:
-    """native-audit — host tools, user's browser, no Docker."""
+def _print_table(rows: list[tuple[str, str, str, str]]) -> None:
+    """Aligned plain-text columns: Tool, Kind, Status, Path."""
+    headers = ("Tool", "Kind", "Status", "Path")
+    widths = [max(len(row[i]) for row in (*rows, headers)) for i in range(4)]
+    print("Host capabilities")
+    print("  ".join(cell.ljust(width) for cell, width in zip(headers, widths)).rstrip())
+    print("  ".join("-" * width for width in widths))
+    for row in rows:
+        print("  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip())
 
 
-@app.command()
-def doctor() -> None:
+def doctor() -> int:
     """Show detected tools, browsers, and the LLM endpoint in use."""
     from .llm import Endpoint, LLMError, probe
     from .registry import AUDIT_TOOLS, BROWSERS, discover
 
     profile = discover()
 
-    table = Table(title="Host capabilities")
-    table.add_column("Tool")
-    table.add_column("Kind")
-    table.add_column("Status")
-    table.add_column("Path")
+    rows: list[tuple[str, str, str, str]] = []
     for name in AUDIT_TOOLS:
         path = profile.tools.get(name)
-        table.add_row(name, "tool", "[green]ok[/green]" if path else "[yellow]missing[/yellow]", path or "-")
+        rows.append((name, "tool", "ok" if path else "missing", path or "-"))
     for name in BROWSERS:
         path = profile.browsers.get(name)
-        table.add_row(name, "browser", "[green]ok[/green]" if path else "[yellow]missing[/yellow]", path or "-")
-    console.print(table)
+        rows.append((name, "browser", "ok" if path else "missing", path or "-"))
+    _print_table(rows)
 
     if profile.browser is None:
-        console.print("[yellow]No Chromium/Chrome/Brave on PATH; CDP features need one later.[/yellow]")
+        print("No Chromium/Chrome/Brave on PATH; CDP features need one later.")
     else:
-        console.print(f"Browser for CDP: {profile.browser}")
+        print(f"Browser for CDP: {profile.browser}")
 
     try:
         endpoint = Endpoint.from_env()
     except LLMError as exc:
-        console.print(f"[red]LLM config error:[/red] {exc}")
-        raise typer.Exit(code=2) from exc
+        print(f"LLM config error: {exc}", file=sys.stderr)
+        return 2
 
-    console.print(f"LLM endpoint: {endpoint.describe()}")
+    print(f"LLM endpoint: {endpoint.describe()}")
     if endpoint.is_local:
         ok, detail = probe(endpoint)
-        console.print(f"[green]{detail}[/green]" if ok else f"[yellow]{detail}[/yellow]")
+        print(detail)
         if not ok:
-            console.print("Start the local model server yourself; native-audit installs nothing.")
+            print("Start the local model server yourself; native-audit installs nothing.")
     else:
-        console.print("LLM probe skipped: localhost only.")
+        print("LLM probe skipped: localhost only.")
 
-    console.print("Nothing was installed.")
+    print("Nothing was installed.")
+    return 0
 
 
-def main() -> None:
-    app()
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="native-audit", description=DESCRIPTION)
+    parser.add_argument("--version", action="version", version=_version())
+    sub = parser.add_subparsers(dest="command", metavar="COMMAND")
+    doctor_cmd = sub.add_parser(
+        "doctor", help="Show detected tools, browsers, and the LLM endpoint in use."
+    )
+    doctor_cmd.set_defaults(handler=doctor)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    handler = getattr(args, "handler", None)
+    if handler is None:
+        parser.print_help()
+        return 0
+    return handler()
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
