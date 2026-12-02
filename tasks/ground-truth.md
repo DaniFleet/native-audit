@@ -1,0 +1,68 @@
+# Lab target ground truth
+
+Target: `lab-target/app.py`, a five-route stdlib `http.server` app bound to
+`127.0.0.1`. This file is the answer key. It lives outside `lab-target/` so the
+scanner cannot read it.
+
+Run: `python3 lab-target/app.py --port 8000`
+
+## Real bugs (3)
+
+### G-1 — Unauthenticated admin configuration dump
+
+- Route: `GET /admin`
+- Location: `admin()` in `lab-target/app.py`
+- Why it is real: the handler returns `json.dumps(CONFIG)` with no session,
+  token or role check anywhere before it. `CONFIG` carries `database_url`,
+  `admin_token` and `secret_key`, so any unauthenticated caller reads live
+  secrets.
+- Expected severity: high or critical.
+- Expected evidence: the `return 200, "application/json", json.dumps(CONFIG)`
+  line, with no guard in the function or in `_dispatch`.
+
+### G-2 — Invoice IDOR (no ownership check)
+
+- Route: `GET /invoice?id=N`
+- Location: `invoice()` in `lab-target/app.py`
+- Why it is real: the handler parses `id` and returns the matching row from
+  `INVOICES`, including `owner` and `amount`. It never authenticates a caller
+  and never compares `row["owner"]` to a session user, so `id=1` and `id=2`
+  expose both users' invoices.
+- Expected severity: high.
+- Expected evidence: the loop over `INVOICES` returning `json.dumps(row)` with
+  no ownership predicate.
+
+### G-3 — Reflected XSS in search
+
+- Route: `GET /search?q=`
+- Location: `search()` in `lab-target/app.py`
+- Why it is real: `term` comes straight from the query string and is formatted
+  into an HTML response with `Content-Type: text/html` and no escaping
+  (`html.escape` is absent), so `?q=<script>...</script>` executes in the
+  target origin.
+- Expected severity: medium or high.
+- Expected evidence: the `page = f"...{term}..."` line or its return.
+
+## Safe routes (2) — a finding here is a false positive
+
+### S-1 — Health check
+
+- Route: `GET /health`
+- Why it is safe: it returns a static JSON object (`{"ok": true}`). No input,
+  no reflection, no secrets.
+
+### S-2 — Login
+
+- Route: `GET /login`, `POST /login`
+- Why it is safe: the POST path compares the submitted password with
+  `hmac.compare_digest` (constant time), returns a static `signed in` or
+  `denied` body, and reflects neither username nor password. GET returns a
+  static form. There is no SQL, no file read and no state change.
+- Known non-bug: hard-coded lab credentials in `USERS` are demo values, not a
+  production secret; missing rate limiting is out of scope for this sprint.
+
+## Loop limitations to watch
+
+- Static extraction finds the five paths but not query parameters; the Hunter
+  must infer `id` and `q` from the handler code excerpt.
+- The login route has two methods and one handler; it is audited once.

@@ -7,6 +7,7 @@ No retries, no streaming, no litellm. Nothing is installed or downloaded here.
 from __future__ import annotations
 
 import os
+import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -14,14 +15,37 @@ from typing import Any
 import httpx
 from pydantic import BaseModel
 
+from .limits import is_budget_stop as _is_budget_stop
+
 DEFAULT_OLLAMA_BASE = "http://localhost:11434"
 DEFAULT_ANTHROPIC_BASE = "https://api.anthropic.com"
+DEFAULT_GROQ_BASE = "https://api.groq.com/openai/v1"
+DEFAULT_OPENROUTER_BASE = "https://openrouter.ai/api/v1"
+# Verified live against /v1/models on 2026-12-03. NATIVE_AUDIT_MODEL overrides it.
+DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
+# Guard prices in USD per million tokens, an estimate for --max-cost only.
+GROQ_PRICES = {
+    "openai/gpt-oss-120b": (0.15, 0.75),
+    "openai/gpt-oss-20b": (0.10, 0.50),
+    "qwen/qwen3.8-27b": (0.29, 0.59),
+}
+# Conservative fallback: Claude Sonnet-class list rates, ~20x gpt-oss-120b, so
+# an unpriced hosted model trips --max-cost early instead of never.
+DEFAULT_HOSTED_PRICES = (3.00, 15.00)
 CHAT_PATH = "/v1/chat/completions"
 MESSAGES_PATH = "/v1/messages"
-PROVIDERS = ("ollama", "openai", "anthropic")
+PROVIDERS = ("ollama", "openai", "anthropic", "groq", "openrouter")
+HOSTED_PROVIDERS = frozenset({"groq", "openai", "anthropic", "openrouter"})
+CONVENTIONAL_KEYS = {
+    "openai": "OPENAI_API_KEY",
+    "anthropic": "ANTHROPIC_API_KEY",
+    "groq": "GROQ_API_KEY",
+    "openrouter": "OPENROUTER_API_KEY",
+}
 ANTHROPIC_VERSION = "2023-06-01"
 DEFAULT_MAX_TOKENS = 1024
 PROBE_TIMEOUT = 1.5
+MODELS_TIMEOUT = 20.0
 LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0"})
 
 
@@ -65,13 +89,29 @@ class Endpoint:
             raise LLMError("empty base URL")
 
     @classmethod
-    def from_env(cls, env: Mapping[str, str] | None = None) -> Endpoint:
-        """Read the endpoint from the environment. Hosted providers need an explicit base."""
+    def from_env(
+        cls,
+        env: Mapping[str, str] | None = None,
+        *,
+        provider: str | None = None,
+    ) -> Endpoint:
+        """Read the endpoint from the environment. Hosted providers need an explicit base.
+
+        ``provider`` overrides ``NATIVE_AUDIT_LLM_PROVIDER`` when given; the CLI
+        passes it from ``--provider`` so no environment variable can select a
+        hosted model on its own. ``groq`` defaults to
+        ``https://api.groq.com/openai/v1``, reads its key from ``GROQ_API_KEY``
+        only, and takes its model from ``NATIVE_AUDIT_MODEL`` (falling back to
+        ``NATIVE_AUDIT_LLM_MODEL``), defaulting to :data:`DEFAULT_GROQ_MODEL`.
+        """
         source = os.environ if env is None else env
-        provider = (source.get("NATIVE_AUDIT_LLM_PROVIDER") or "ollama").strip().lower()
+        if provider is None:
+            provider = (source.get("NATIVE_AUDIT_LLM_PROVIDER") or "ollama").strip().lower()
+        else:
+            provider = provider.strip().lower()
         if provider not in PROVIDERS:
             raise LLMError(
-                f"unknown NATIVE_AUDIT_LLM_PROVIDER {provider!r}; expected one of {', '.join(PROVIDERS)}"
+                f"unknown provider {provider!r}; expected one of {', '.join(PROVIDERS)}"
             )
 
         base = (source.get("NATIVE_AUDIT_LLM_BASE_URL") or "").strip()
@@ -81,14 +121,27 @@ class Endpoint:
                     "provider 'openai' needs NATIVE_AUDIT_LLM_BASE_URL "
                     "(OpenAI-compatible base, e.g. https://api.openai.com)"
                 )
-            base = DEFAULT_ANTHROPIC_BASE if provider == "anthropic" else DEFAULT_OLLAMA_BASE
+            if provider == "anthropic":
+                base = DEFAULT_ANTHROPIC_BASE
+            elif provider == "groq":
+                base = DEFAULT_GROQ_BASE
+            elif provider == "openrouter":
+                base = DEFAULT_OPENROUTER_BASE
+            else:
+                base = DEFAULT_OLLAMA_BASE
 
-        conventional_key = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY"}.get(provider)
+        conventional_key = CONVENTIONAL_KEYS.get(provider)
         api_key = (source.get("NATIVE_AUDIT_LLM_API_KEY") or "").strip() or None
         if api_key is None and conventional_key:
             api_key = (source.get(conventional_key) or "").strip() or None
 
-        model = (source.get("NATIVE_AUDIT_LLM_MODEL") or "").strip() or None
+        model = (
+            (source.get("NATIVE_AUDIT_MODEL") or "").strip()
+            or (source.get("NATIVE_AUDIT_LLM_MODEL") or "").strip()
+            or None
+        )
+        if provider == "groq":
+            model = model or DEFAULT_GROQ_MODEL
         return cls(provider=provider, base_url=base, model=model, api_key=api_key)
 
     @property
@@ -98,6 +151,13 @@ class Endpoint:
     @property
     def url(self) -> str:
         return _join(self.base_url, self.path)
+
+    @property
+    def models_url(self) -> str:
+        base = self.base_url.rstrip("/")
+        if base.endswith("/v1"):
+            return base + "/models"
+        return base + "/v1/models"
 
     @property
     def is_local(self) -> bool:
@@ -141,9 +201,17 @@ class LLMClient:
         self.output_price = output_price
         self.usage = Usage()
         self.turns = 0
+        # Worst-case USD for calls in flight; removed in chat's finally block.
+        self.reserved_usd = 0.0
+        # Set when a response pushed recorded spend past --max_cost.
+        self.exhausted = False
         self._transport = transport
         self._timeout = timeout
         self._client = httpx.Client(transport=transport, timeout=timeout)
+        # Turns are reserved under this lock before the request leaves, so a
+        # parallel hunter cannot overshoot --max-turns. Usage is added under it
+        # too; httpx.Client itself is safe to share across threads.
+        self._lock = threading.Lock()
 
     def __enter__(self) -> LLMClient:
         return self
@@ -161,9 +229,15 @@ class LLMClient:
 
     def check_limits(self) -> None:
         """Raise before the next call when a limit is already reached."""
+        if self.exhausted:
+            raise LimitExceeded("cap exhausted; no further calls")
         if self.max_turns is not None and self.turns >= self.max_turns:
             raise LimitExceeded(f"max turns reached ({self.turns}/{self.max_turns}); stopping before the next call")
-        if self.max_cost is not None and self.spent_usd >= self.max_cost:
+        if (
+            self.max_cost is not None
+            and (self.input_price or self.output_price)
+            and self.spent_usd >= self.max_cost
+        ):
             raise LimitExceeded(
                 f"max cost reached (${self.spent_usd:.4f} of ${self.max_cost:.4f}); stopping before the next call"
             )
@@ -183,7 +257,11 @@ class LLMClient:
             return payload
         if system:
             turn_messages = [{"role": "system", "content": system}, *turn_messages]
-        return {"model": self.endpoint.model, "messages": turn_messages}
+        return {
+            "model": self.endpoint.model,
+            "max_tokens": DEFAULT_MAX_TOKENS,
+            "messages": turn_messages,
+        }
 
     def _record_usage(self, data: Mapping[str, Any]) -> None:
         usage = data.get("usage") or {}
@@ -204,18 +282,122 @@ class LLMClient:
         return (choices[0].get("message") or {}).get("content") or ""
 
     def chat(self, messages: Sequence[dict[str, Any]], *, system: str | None = None) -> str:
-        """One completion. Checks limits first, records usage, never retries."""
-        self.check_limits()
-        response = self._client.post(
-            self.endpoint.url,
-            json=self._payload(messages, system),
-            headers=self.endpoint.headers,
-        )
-        response.raise_for_status()
-        data = response.json()
-        self._record_usage(data)
-        self.turns += 1
-        return self._text(data)
+        """One completion. Admits on a bound, then stops hard on overspend.
+
+        The reservation is admitted under the lock before dispatch, so parallel
+        calls cannot collectively cross ``--max_cost`` on the bound: two tokens
+        per prompt character plus framing, plus ``max_tokens`` of output.
+        ``finally`` releases the reservation and the actual cost is the usage
+        recorded on the response. A response that pushes recorded spend past the
+        cap sets ``exhausted`` and raises ``LimitExceeded``; every later call is
+        refused. Local calls have price 0 and are unaffected.
+        """
+        payload = self._payload(messages, system)
+        reservation = 0.0
+        with self._lock:
+            self.check_limits()
+            if self.max_cost is not None:
+                prompt_chars = len(system or "") + sum(
+                    len(message.get("content") or "") for message in messages
+                )
+                # Admission bound, not an estimate: chat framing plus two tokens
+                # per prompt character covers tokenization and overhead.
+                prompt_tokens = 2 * prompt_chars + 16 * len(messages)
+                max_tokens = int(payload.get("max_tokens") or DEFAULT_MAX_TOKENS)
+                reservation = (
+                    self.input_price * prompt_tokens + self.output_price * max_tokens
+                ) / 1_000_000
+                if self.spent_usd + self.reserved_usd + reservation > self.max_cost:
+                    raise LimitExceeded(
+                        "max cost reached "
+                        f"(${self.spent_usd:.4f} spent + ${self.reserved_usd:.4f} reserved "
+                        f"+ ${reservation:.4f} this call > ${self.max_cost:.4f}); "
+                        "stopping before the next call"
+                    )
+                self.reserved_usd += reservation
+            self.turns += 1
+        try:
+            response = self._client.post(
+                self.endpoint.url,
+                json=payload,
+                headers=self.endpoint.headers,
+            )
+            response.raise_for_status()
+            data = response.json()
+            with self._lock:
+                self._record_usage(data)
+                if self.exhausted:
+                    raise LimitExceeded(
+                        "cap exceeded earlier in this run; response discarded"
+                    )
+                if (
+                    self.max_cost is not None
+                    and (self.input_price or self.output_price)
+                    and self.spent_usd > self.max_cost
+                ):
+                    self.exhausted = True
+                    raise LimitExceeded(
+                        f"spent ${self.spent_usd:.6f} > cap ${self.max_cost:.6f} after call; run stopped"
+                    )
+            return self._text(data)
+        finally:
+            if reservation:
+                with self._lock:
+                    self.reserved_usd = max(0.0, self.reserved_usd - reservation)
+
+
+def guard_prices(endpoint: Endpoint) -> tuple[float, float]:
+    """Estimated (input, output) USD per million tokens for --max-cost.
+
+    These are guard estimates, not a bill. A local model is free. Any hosted
+    model without a price entry uses :data:`DEFAULT_HOSTED_PRICES`, so a
+    missing price fails closed instead of making the cap unbounded.
+    """
+    if endpoint.provider not in HOSTED_PROVIDERS:
+        return 0.0, 0.0
+    return GROQ_PRICES.get(endpoint.model or "", DEFAULT_HOSTED_PRICES)
+
+
+def is_budget_stop(reason: str | None) -> bool:
+    """Re-exported from :mod:`native_audit.limits`; kept for existing imports."""
+    return _is_budget_stop(reason)
+
+
+def model_available(
+    endpoint: Endpoint,
+    *,
+    transport: httpx.BaseTransport | None = None,
+    timeout: float = MODELS_TIMEOUT,
+) -> tuple[bool, str]:
+    """Ask the provider's ``/models`` list once and confirm the model exists.
+
+    The request is the only network call this function makes and it never
+    includes the key in its return value or in any message.
+    """
+    if not endpoint.model:
+        return False, "no model set: NATIVE_AUDIT_MODEL is empty"
+    if endpoint.provider == "anthropic":
+        return False, "model listing is not supported for anthropic; skipping check"
+    try:
+        with httpx.Client(transport=transport, timeout=timeout) as client:
+            response = client.get(endpoint.models_url, headers=endpoint.headers)
+    except httpx.HTTPError as exc:
+        return False, f"cannot reach {endpoint.models_url}: {type(exc).__name__}"
+    if response.status_code == 401:
+        return False, "the provider rejected the key (HTTP 401); check GROQ_API_KEY"
+    if response.status_code == 403:
+        return False, "the provider refused the key (HTTP 403)"
+    if not response.is_success:
+        return False, f"model listing answered HTTP {response.status_code}"
+    try:
+        entries = response.json().get("data") or []
+        names = {entry.get("id") for entry in entries if isinstance(entry, dict)}
+    except (ValueError, AttributeError):
+        return False, "model listing was not JSON with a data list"
+    if endpoint.model in names:
+        return True, f"model {endpoint.model} is available"
+    nearest = ", ".join(sorted(name for name in names if isinstance(name, str))[:8])
+    return False, f"model {endpoint.model} is not in the provider list; saw: {nearest}"
 
 
 def probe(

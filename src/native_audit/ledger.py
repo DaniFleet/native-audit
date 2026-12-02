@@ -90,14 +90,15 @@ class Scope(BaseModel):
 
 
 class Coverage(BaseModel):
-    """Checked versus pending files and endpoints, kept sorted and unique."""
+    """Checked, pending and dropped endpoints. ``dropped`` carries the reason."""
 
     model_config = ConfigDict(**_STRICT, validate_assignment=True)
 
     checked: list[str] = Field(default_factory=list)
     pending: list[str] = Field(default_factory=list)
+    dropped: list[str] = Field(default_factory=list)
 
-    @field_validator("checked", "pending")
+    @field_validator("checked", "pending", "dropped")
     @classmethod
     def _sorted(cls, values: list[str]) -> list[str]:
         for value in values:
@@ -186,7 +187,19 @@ class Ledger:
             raise ValueError("checked item must be a non-empty string")
         checked = [*self.coverage.checked, item]
         pending = [value for value in self.coverage.pending if value != item]
-        self.coverage = Coverage(checked=checked, pending=pending)
+        self.coverage = Coverage(checked=checked, pending=pending, dropped=self.coverage.dropped)
+        self.save()
+
+    def record_drop(self, reason: str) -> None:
+        """Keep a rejected or unparseable candidate and why it was dropped."""
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("drop reason must be a non-empty string")
+        dropped = [*self.coverage.dropped, reason]
+        self.coverage = Coverage(
+            checked=self.coverage.checked,
+            pending=self.coverage.pending,
+            dropped=dropped,
+        )
         self.save()
 
     def add_finding(self, finding: Finding) -> None:

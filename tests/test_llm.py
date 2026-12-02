@@ -3,17 +3,26 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 import pytest
 
 from native_audit.llm import (
     DEFAULT_ANTHROPIC_BASE,
+    DEFAULT_GROQ_BASE,
+    DEFAULT_HOSTED_PRICES,
+    DEFAULT_MAX_TOKENS,
     DEFAULT_OLLAMA_BASE,
+    DEFAULT_OPENROUTER_BASE,
+    GROQ_PRICES,
     Endpoint,
     LimitExceeded,
     LLMClient,
     LLMError,
+    guard_prices,
     probe,
 )
 
@@ -124,16 +133,304 @@ def test_max_turns_zero_makes_no_request() -> None:
 def test_max_cost_stops_before_the_next_call() -> None:
     requests, transport = _recorder([_ollama_reply(prompt=3, completion=0)])
     endpoint = Endpoint("openai", "https://api.openai.com", model="m", api_key="k")
-    # $1 per input token, so one three-token call already exceeds the budget.
+    # $1 per token. "one" plus framing bounds the first call at 1046 tokens
+    # ($1046); after the actual 3-token spend, the next bound no longer fits.
     with LLMClient(
-        endpoint, transport=transport, max_cost=2.0, input_price=1_000_000, output_price=1_000_000
+        endpoint, transport=transport, max_cost=1046.5, input_price=1_000_000, output_price=1_000_000
     ) as client:
         client.chat([{"role": "user", "content": "one"}])
         assert client.spent_usd == 3.0
+        assert client.reserved_usd == 0.0
         with pytest.raises(LimitExceeded):
             client.chat([{"role": "user", "content": "two"}])
 
     assert len(requests) == 1
+
+
+def test_framing_bound_refuses_before_any_request() -> None:
+    requests, transport = _recorder([_ollama_reply(prompt=4, completion=0)])
+    endpoint = Endpoint("openai", "https://api.openai.com", model="m", api_key="k")
+
+    # One content character still carries framing: (2 * 1 + 16) tokens at $1/M
+    # is $0.000018. A chars/4 estimate would admit it; the bound must not.
+    with LLMClient(
+        endpoint, transport=transport, max_cost=0.00001, input_price=1.0, output_price=0.0
+    ) as client:
+        with pytest.raises(LimitExceeded, match="max cost"):
+            client.chat([{"role": "user", "content": "x"}])
+        assert client.reserved_usd == 0.0
+        assert client.exhausted is False
+
+    assert requests == []
+
+
+def test_over_bound_response_trips_the_hard_stop() -> None:
+    requests, transport = _recorder([_ollama_reply(prompt=1000, completion=0)])
+    endpoint = Endpoint("openai", "https://api.openai.com", model="m", api_key="k")
+
+    # The bound admits the call; the provider reports 1000 input tokens and
+    # the actual cost lands far past the cap.
+    with LLMClient(
+        endpoint, transport=transport, max_cost=0.00006, input_price=3.0, output_price=0.0
+    ) as client:
+        with pytest.raises(LimitExceeded, match="after call; run stopped"):
+            client.chat([{"role": "user", "content": "x"}])
+        assert client.exhausted is True
+        assert client.spent_usd > client.max_cost
+        assert client.reserved_usd == 0.0
+        with pytest.raises(LimitExceeded, match="cap exhausted; no further calls"):
+            client.chat([{"role": "user", "content": "x"}])
+
+    assert len(requests) == 1
+
+
+def test_cap_below_one_reservation_refuses_before_any_request() -> None:
+    requests, transport = _recorder([_ollama_reply()])
+    endpoint = Endpoint("openai", "https://api.openai.com", model="m", api_key="k")
+
+    with LLMClient(
+        endpoint, transport=transport, max_cost=0.0001, input_price=3.0, output_price=15.0
+    ) as client:
+        with pytest.raises(LimitExceeded, match="max cost"):
+            client.chat([{"role": "user", "content": "hi"}])
+        assert client.reserved_usd == 0.0
+
+    assert requests == []
+
+
+def test_cost_reservation_releases_the_difference() -> None:
+    _, transport = _recorder([_ollama_reply(prompt=10, completion=5)])
+    endpoint = Endpoint("openai", "https://api.openai.com", model="m", api_key="k")
+
+    with LLMClient(
+        endpoint, transport=transport, max_cost=1.0, input_price=3.0, output_price=15.0
+    ) as client:
+        client.chat([{"role": "user", "content": "hi"}])
+        expected = (3.0 * 10 + 15.0 * 5) / 1_000_000
+        assert client.reserved_usd == 0.0
+        assert client.spent_usd == pytest.approx(expected)
+        assert client.spent_usd < 0.015  # below the released worst case
+
+
+def test_four_concurrent_calls_never_cross_the_cap() -> None:
+    requests, transport = _recorder([_ollama_reply(prompt=10, completion=5)])
+    endpoint = Endpoint("openai", "https://api.openai.com", model="m", api_key="k")
+
+    def call(client: LLMClient) -> bool:
+        try:
+            client.chat([{"role": "user", "content": "hello"}])
+            return True
+        except LimitExceeded:
+            return False
+
+    with LLMClient(
+        endpoint,
+        transport=transport,
+        max_cost=0.001,
+        input_price=0.15,
+        output_price=0.75,
+    ) as client:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            outcomes = list(pool.map(call, [client] * 4))
+        assert client.reserved_usd == 0.0
+        assert client.spent_usd <= 0.001
+        assert len(requests) <= 4
+
+    assert any(outcomes)
+
+
+def test_local_prices_are_free_under_a_cost_cap() -> None:
+    requests, transport = _recorder([_ollama_reply(prompt=100, completion=50)])
+    endpoint = Endpoint("ollama", DEFAULT_OLLAMA_BASE, model="qwen2.5-coder")
+
+    with LLMClient(endpoint, transport=transport, max_cost=0.0) as client:
+        assert client.chat([{"role": "user", "content": "hi"}]) == "ok"
+        assert client.spent_usd == 0.0
+        assert client.reserved_usd == 0.0
+
+    assert len(requests) == 1
+
+
+def test_conforming_parallel_calls_stay_within_the_cap() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        time.sleep(0.05)
+        # Conforming provider: prompt at 4 chars/token, completion == max_tokens.
+        return httpx.Response(200, json=_ollama_reply(prompt=1, completion=1024))
+
+    endpoint = Endpoint("openai", "https://api.openai.com", model="m", api_key="k")
+
+    def call(client: LLMClient) -> bool:
+        try:
+            client.chat([{"role": "user", "content": "abcd"}])
+            return True
+        except LimitExceeded:
+            return False
+
+    with LLMClient(
+        endpoint,
+        transport=httpx.MockTransport(handler),
+        max_cost=0.001,
+        input_price=0.15,
+        output_price=0.75,
+    ) as client:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            outcomes = list(pool.map(call, [client] * 4))
+        assert outcomes.count(True) >= 1, "no call was admitted under the cap"
+        assert client.spent_usd <= 0.001
+        assert client.reserved_usd == 0.0
+
+    assert len(requests) == outcomes.count(True)
+
+
+def test_oversized_response_stops_the_run_after_one_call() -> None:
+    requests, transport = _recorder([_ollama_reply(prompt=1, completion=2250)])
+    endpoint = Endpoint("openai", "https://api.openai.com", model="m", api_key="k")
+
+    with LLMClient(
+        endpoint,
+        transport=transport,
+        max_cost=0.05,
+        input_price=0.0,
+        output_price=40.0,
+    ) as client:
+        # The reservation covers 1024 output tokens (0.04096 <= 0.05); the
+        # provider returns 2250, charged at 0.09, so the hard stop fires.
+        with pytest.raises(LimitExceeded, match="after call; run stopped"):
+            client.chat([{"role": "user", "content": "abcd"}])
+        assert client.spent_usd == pytest.approx(0.09)
+        assert client.spent_usd > client.max_cost
+        assert client.exhausted is True
+        assert client.reserved_usd == 0.0
+        with pytest.raises(LimitExceeded, match="cap exhausted; no further calls"):
+            client.chat([{"role": "user", "content": "abcd"}])
+
+    assert len(requests) == 1
+
+
+def test_input_only_priced_parallel_calls_stay_within_the_cap() -> None:
+    requests: list[httpx.Request] = []
+    content = "x" * 40
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        time.sleep(0.05)
+        # A provider at the bound: one token per character of prompt.
+        return httpx.Response(200, json=_ollama_reply(prompt=len(content), completion=1))
+
+    endpoint = Endpoint("openai", "https://api.openai.com", model="m", api_key="k")
+
+    def call(client: LLMClient) -> bool:
+        try:
+            client.chat([{"role": "user", "content": content}])
+            return True
+        except LimitExceeded:
+            return False
+
+    # 40 chars plus framing reserves 96 tokens at $10/M ($0.00096), so the cap
+    # admits one call. A chars/4 estimate would admit four and overspend.
+    with LLMClient(
+        endpoint,
+        transport=httpx.MockTransport(handler),
+        max_cost=0.001,
+        input_price=10.0,
+        output_price=0.0,
+    ) as client:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            outcomes = list(pool.map(call, [client] * 4))
+        assert outcomes.count(True) >= 1
+        assert client.spent_usd <= 0.001
+        assert client.reserved_usd == 0.0
+
+    assert len(requests) == outcomes.count(True)
+
+
+def test_every_provider_payload_carries_max_tokens() -> None:
+    providers = (
+        ("openrouter", DEFAULT_OPENROUTER_BASE),
+        ("groq", DEFAULT_GROQ_BASE),
+        ("openai", "https://api.openai.com"),
+        ("anthropic", DEFAULT_ANTHROPIC_BASE),
+    )
+    for provider, base in providers:
+        with LLMClient(Endpoint(provider, base, model="m", api_key="k")) as client:
+            payload = client._payload([{"role": "user", "content": "hi"}], "sys")
+        assert payload["max_tokens"] == DEFAULT_MAX_TOKENS, provider
+
+
+def test_two_crossing_calls_raise_one_stop_and_one_discard() -> None:
+    barrier = threading.Barrier(2, timeout=5)
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        try:
+            barrier.wait()
+        except threading.BrokenBarrierError:
+            pass
+        return httpx.Response(200, json=_ollama_reply(prompt=1000, completion=0))
+
+    endpoint = Endpoint("openai", "https://api.openai.com", model="m", api_key="k")
+
+    def call(client: LLMClient) -> str | None:
+        try:
+            client.chat([{"role": "user", "content": "x"}])
+            return None
+        except LimitExceeded as exc:
+            return str(exc)
+
+    with LLMClient(
+        endpoint,
+        transport=httpx.MockTransport(handler),
+        max_cost=0.0002,
+        input_price=3.0,
+        output_price=0.0,
+    ) as client:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            messages = [message for message in pool.map(call, [client] * 2) if message]
+        assert client.exhausted is True
+        assert client.reserved_usd == 0.0
+        with pytest.raises(LimitExceeded, match="cap exhausted; no further calls"):
+            client.chat([{"role": "user", "content": "x"}])
+
+    assert len(requests) == 2, "the post-exhaustion call must not be dispatched"
+    assert sum("after call; run stopped" in message for message in messages) == 1
+    assert sum("response discarded" in message for message in messages) == 1
+
+
+def test_reservation_is_zero_after_success_refusal_and_error() -> None:
+    endpoint = Endpoint("openai", "https://api.openai.com", model="m", api_key="k")
+
+    _, transport = _recorder([_ollama_reply(prompt=1, completion=1)])
+    with LLMClient(
+        endpoint, transport=transport, max_cost=1.0, input_price=0.15, output_price=0.75
+    ) as client:
+        client.chat([{"role": "user", "content": "abcd"}])
+        assert client.reserved_usd == 0.0
+
+    _, transport = _recorder([_ollama_reply()])
+    with LLMClient(
+        endpoint, transport=transport, max_cost=0.0001, input_price=3.0, output_price=15.0
+    ) as client:
+        with pytest.raises(LimitExceeded):
+            client.chat([{"role": "user", "content": "abcd"}])
+        assert client.reserved_usd == 0.0
+
+    def failing(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused", request=request)
+
+    with LLMClient(
+        endpoint,
+        transport=httpx.MockTransport(failing),
+        max_cost=1.0,
+        input_price=0.15,
+        output_price=0.75,
+    ) as client:
+        with pytest.raises(httpx.ConnectError):
+            client.chat([{"role": "user", "content": "abcd"}])
+        assert client.reserved_usd == 0.0
 
 
 def test_from_env_defaults_to_local_ollama() -> None:
@@ -164,6 +461,18 @@ def test_from_env_reads_provider_key_without_exposing_it() -> None:
 def test_from_env_rejects_unknown_provider() -> None:
     with pytest.raises(LLMError):
         Endpoint.from_env({"NATIVE_AUDIT_LLM_PROVIDER": "litellm"})
+
+
+def test_guard_prices_fail_closed_for_an_unpriced_hosted_provider() -> None:
+    openrouter = Endpoint("openrouter", DEFAULT_OPENROUTER_BASE, model="vendor/unknown", api_key="k")
+    assert guard_prices(openrouter) == DEFAULT_HOSTED_PRICES
+    assert DEFAULT_HOSTED_PRICES == (3.0, 15.0)
+
+    local = Endpoint("ollama", DEFAULT_OLLAMA_BASE, model="qwen2.5-coder")
+    assert guard_prices(local) == (0.0, 0.0)
+
+    groq = Endpoint("groq", DEFAULT_GROQ_BASE, model="openai/gpt-oss-120b", api_key="k")
+    assert guard_prices(groq) == GROQ_PRICES["openai/gpt-oss-120b"]
 
 
 def test_probe_answers_on_local_ollama() -> None:

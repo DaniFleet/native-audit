@@ -3,12 +3,14 @@
 Index: `native-audit` — lean, Docker-free grey-box security audit agent (Python 3.11+;
 `httpx`, `pydantic`, `websockets`, CLI on argparse; host tools found with `shutil.which`).
 
-Status: 🟡 Incubator — Sprint 2 PASS (2026-12-03): safety and memory (SPEC §7.2) in
-`scope_guard.py`, `sandbox.py`, `executor.py`, `ledger.py`, 140 tests. Tree uncommitted;
-snapshot commit is Daniel's call. No CLI command is wired yet: `scan` and `resume` do not exist.
+Status: 🟡 Incubator — Sprint 3 ACCEPTED (2026-12-03) with residuals: Hunter/Skeptic loop
+(`orchestrator.py`, `verifier.py`, `reporters/markdown.py`, `cli.py scan`) proven
+live on a seeded stdlib target: 5 routes, 3/3 known bugs, 0 false positives, 8
+turns. 193 tests. Reviewer FAIL open on stop-reason wording; Daniel accepted the
+slice. Commit is pending Daniel's go and will carry its hash here when it lands.
 
-Next action: Sprint 3 (`orchestrator.py`, `verifier.py`, `reporters/markdown.py`) once §9's
-first-target question is settled.
+Next action: commit on Daniel's go, then the Sprint 4 question (CDP browser
+bridge, HAR/JWT session, SARIF). Nothing is committed yet.
 
 ## What works
 
@@ -16,9 +18,9 @@ first-target question is settled.
 - `.venv/bin/native-audit --version` → `native-audit 0.0.1`.
 - `.venv/bin/native-audit doctor` → tool/browser table, LLM endpoint, localhost-only Ollama probe.
   Exits 0 when Ollama is down and says so; installs nothing.
-- `.venv/bin/pytest -q` → `140 passed` (no external network: `httpx.MockTransport`, registry tested
-  against a fake PATH directory; the sandbox tests start a loopback listener and prove a confined
-  local run cannot reach it).
+- `.venv/bin/pytest -q` → `193 passed` (no external network: `httpx.MockTransport`,
+  registry tested against a fake PATH directory; the sandbox tests start a loopback listener
+  and prove a confined local run cannot reach it).
 - Scope lock (`scope_guard.py`): exact `--url` scheme+host+port and `--repo` real-path allowlist;
   refuses suffix hosts, userinfo, non-http(s), port drift, `..` and symlink escapes, bare-string
   commands, and URL/IP argv tokens outside the allowlist. Reasons only, never an exception.
@@ -36,10 +38,39 @@ first-target question is settled.
   spawn flags and non-read-only git subcommands are refused, and `run(guard=...)` checks scope
   before any confirm.
 - Ledger (`ledger.py`): strict pydantic `Scope`/`Coverage`/`Finding` (extra fields refused),
-  `.audit/{scope,coverage,findings}.json` written atomically and byte-identical on reopen.
+  `.audit/{scope,coverage,findings}.json` written atomically and byte-identical on reopen;
+  `Coverage.dropped` carries per-candidate drop reasons.
+- Hunter (`orchestrator.py`): static route extraction over `*.py` (decorators, `path -> (methods,
+  handler)` tables, path comparisons; comment lines and `.venv`/hidden dirs skipped), one strict-JSON
+  Hunter prompt per route, one repair retry, bounded threads (default 4), ledger `pending`→`checked`,
+  overshoot-proof turn reservation in `LLMClient`.
+- Skeptic (`verifier.py`): `real` needs a verbatim excerpt quote plus root cause and one-line fix;
+  `false_positive`, foreign evidence and malformed verdicts are dropped with reasons.
+- Scan (`native-audit scan --repo DIR --url URL`): guard → sandbox check → provider consent →
+  ledger → Hunter → Skeptic → `REPORT.md`; refuses a bad URL/repo/dir, a missing key and a missing
+  model before any turn. Provider comes from `--provider` only (default local `ollama`); a hosted
+  provider (`groq`, `openai`, `anthropic`, `openrouter`) must be named there, and every hosted run
+  prints one egress line (host, files, characters, no code) before the first model call. Groq uses
+  `GROQ_API_KEY` from the environment only, model `NATIVE_AUDIT_MODEL` (default
+  `openai/gpt-oss-120b`) and a live `/models` check.
+- Target read-only: the scan reads `*.py` under `--repo` only; reads are refused on non-regular
+  files (FIFO, socket, device), multi-link files, symlinks at open and any open fd outside
+  `--repo`; each refusal is counted as skipped and a FIFO open never blocks. A filesystem race outside those checks cannot be excluded. The audit dir is
+  written beside the run (`./.audit` by default), never inside the target; an `--audit-dir` inside
+  `--repo` is refused before any write.
+- Spend stop: the first response that pushes recorded spend past `--max-cost` stops the run.
+  The route stays pending, in-flight responses are discarded, later calls are refused, and the
+  CLI prints `scan stopped:` and exits 2 without a report.
+- Live proof (2026-12-03, `lab-target/`, 3 seeded bugs): `scan --repo lab-target
+  --url http://127.0.0.1:8000 --provider groq --max-turns 12 --max-cost 0.25` → 5 routes,
+  3 candidates, 3 findings (1 critical, 2 high), 0 dropped, 8 turns, 2906 in + 2059 out
+  (~$0.002 guard). Scorecard: G-1/G-2/G-3 found with true evidence; S-1/S-2 clean. Target
+  stopped; port closed.
 - Startup, measured 2026-12-02 on this box (Python 3.11.16, load ~5.4, seven warm runs):
-  `--version` ~45 ms CPU (40–56 ms wall; imports only argparse), `doctor` ~340 ms CPU
-  (316–459 ms wall; pays for pydantic, httpx and the Ollama probe).
+  `--version` ~45 ms CPU (40–56 ms wall; imports argparse and the dependency-free `limits`
+  helper only), `doctor` ~340 ms CPU (316–459 ms wall; pays for pydantic, httpx and the Ollama
+  probe). Round 5 kept that path: the shared budget-stop check lives in `limits.py`, standard
+  library only.
 - Install weight, clean Python 3.11 venv with runtime deps only: 15.6 MB of files, 17 MB on disk
   (`du`). pydantic 10.2 MB incl. its core, httpx group 3.7 MB, websockets 1.7 MB.
 
@@ -51,6 +82,26 @@ first-target question is settled.
 - First live runs: localhost and our own lab apps. Any real-world host needs Daniel's dated scope line
   here, one host per run.
 - No secrets in the repo: cookies, HAR files, tokens and `.env` are gitignored and runtime-only.
+
+## Open
+
+- Sprint 3 is accepted with residuals; reviewer FAIL open on stop-reason wording. No commit yet —
+  pending Daniel's go.
+- Residual risks: a filesystem race outside the read checks cannot be excluded; a provider
+  reporting more than its bound can push one call past `--max-cost` (the run stops at once);
+  non-Linux fallback unexercised; read-only `/usr` and `/etc` visible in the sandbox; admitted git
+  subcommands honour repo textconv; hosted `.py` excerpts may include secrets; prompt portability
+  beyond `openai/gpt-oss-120b` unproven.
+- `resume` is not implemented; a second scan into the same `.audit` can collide on finding ids.
+- Live-run incident: without `NATIVE_AUDIT_LLM_PROVIDER=groq` the first invocation refused
+  `no model set` before any turn (0 spend). The provider now comes from `--provider` only.
+- Hosted egress is explicit (Daniel, 2026-12-03): provider comes from `--provider` only, default
+  local; `NATIVE_AUDIT_LLM_PROVIDER` cannot select a hosted model, and a hosted run prints one
+  egress line (host, files, characters, no code) before the first model call (SPEC §8). The scan
+  reads `*.py` under `--repo` only; secrets inside `.py` would still be excerpted.
+- Prompt portability is unproven beyond `openai/gpt-oss-120b`; excerpts are 90 lines/6 KB and may
+  miss cross-file middleware.
+- CDP browser, HAR/JWT sessions and SARIF remain Sprint 4. No live host-tool run yet.
 
 ## Sources
 

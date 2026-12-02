@@ -159,7 +159,7 @@ def test_reopen_produces_identical_bytes(tmp_path: Path) -> None:
     second = {name: (directory / name).read_bytes() for name in (SCOPE_FILE, COVERAGE_FILE, FINDINGS_FILE)}
 
     assert first == second
-    assert list(json.loads(first[COVERAGE_FILE])) == ["checked", "pending"]
+    assert list(json.loads(first[COVERAGE_FILE])) == ["checked", "dropped", "pending"]
     assert [item["id"] for item in json.loads(first[FINDINGS_FILE])] == ["F-1", "F-2"]
 
 
@@ -170,6 +170,31 @@ def test_writes_leave_no_temporary_files(tmp_path: Path) -> None:
     ledger.add_finding(_finding("F-1"))
 
     assert [path for path in directory.iterdir() if path.name.endswith(".tmp")] == []
+
+
+def test_record_drop_round_trips_and_is_deterministic(tmp_path: Path) -> None:
+    directory = tmp_path / ".audit"
+    ledger = Ledger.open(directory)
+    ledger.coverage = Coverage(checked=["GET /admin"], pending=["GET /health"])
+    ledger.save()
+
+    ledger.record_drop("GET /health [auth]: false positive: static JSON body")
+    ledger.record_drop("GET /admin [xss]: invalid JSON after one retry; skipped")
+
+    expected = [
+        "GET /admin [xss]: invalid JSON after one retry; skipped",
+        "GET /health [auth]: false positive: static JSON body",
+    ]
+    reopened = Ledger.open(directory)
+    assert reopened.coverage.dropped == expected
+
+    first = (directory / COVERAGE_FILE).read_bytes()
+    reopened.save()
+    assert (directory / COVERAGE_FILE).read_bytes() == first
+    assert json.loads(first)["dropped"] == expected
+
+    with pytest.raises(ValueError):
+        reopened.record_drop("   ")
 
 
 def test_malformed_state_raises_ledger_error(tmp_path: Path) -> None:

@@ -24,9 +24,10 @@ Three consequences:
 - No duplicate security tools: detect what `$PATH` already has, use that, skip the rest.
 
 Measured 2026-12-02 on the Arch box (Python 3.11.16, load ~5.4): `native-audit --version`
-takes ~45 ms CPU (40–56 ms wall) and imports only argparse; `native-audit doctor` takes
-~340 ms CPU (316–459 ms wall), paying for pydantic, httpx and the Ollama probe. No blanket
-startup target: the bare CLI is under 50 ms, a full `doctor` run is not.
+takes ~45 ms CPU (40–56 ms wall) and imports only argparse and the dependency-free `limits`
+helper; `native-audit doctor` takes ~340 ms CPU (316–459 ms wall), paying for pydantic, httpx
+and the Ollama probe. No blanket startup target: the bare CLI is under 50 ms, a full `doctor`
+run is not.
 
 ## 2. Dependencies
 
@@ -119,6 +120,8 @@ argparse, so `typer`, `rich`, `click` and `pygments` are absent.
 * Confinement is kernel-enforced and always reported: `Result.confined` is true only when `bwrap`
   ran. On a platform without bubblewrap the executor falls back to the guard alone and marks the
   result `confined=False` with a reason; `sandbox=False` is reported the same way, never silently.
+* The scan writes its audit directory beside the run, never inside the target: an `--audit-dir`
+  that resolves inside `--repo` is refused before any write.
 * No shell injection: every CLI call is `subprocess.run(args_list, shell=False, timeout=60)`.
 * HumanGate: print active network commands in yellow and wait for `[y/N]`. Config may pre-approve only
   statically declared read-only local commands. The gate itself is headless: it calls an injected
@@ -233,6 +236,22 @@ Copied from `NOW.md`; that file stays authoritative while the lab is in the incu
   line in `NOW.md`, one host per run.
 - No secrets in the repo: cookies, HAR files, tokens and `.env` are gitignored and runtime-only.
 - History stays clean: check before any commit; placeholder values only.
+
+The scan reads source files inside `--repo` only. A local model keeps that text on the box.
+Naming a hosted provider with `--provider` is the operator's consent to send route excerpts,
+and every hosted run prints one egress line before the first model call: provider host, files
+read and characters sent, never code text.
+
+Reads are refused on non-regular files (FIFO, socket, device), multi-link files, symlinks at
+open, and any file whose open fd does not resolve under the repo; each refusal is counted and
+skipped, and the file is never read or sent. Opens never block on a FIFO. A filesystem race
+outside those checks cannot be excluded.
+
+Spend admits a call only when its bound fits under the cap: two tokens per prompt character plus
+chat framing, plus `max_tokens` of output. After each response the recorded spend is checked,
+and the first response that pushes it past the cap stops the run: that route stays pending,
+in-flight responses are discarded, no further call is admitted, and the CLI exits 2 with
+`scan stopped:` and no report. No claim is made that a single call cannot exceed the cap.
 
 ## 9. Open questions
 
