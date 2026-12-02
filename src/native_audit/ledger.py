@@ -1,0 +1,300 @@
+"""Resumable audit memory in ``.audit/``: strict models, atomic deterministic JSON.
+
+``scope.json``, ``coverage.json`` and ``findings.json`` are written with sorted
+keys and sorted collections through a temporary file plus ``os.replace``, so the
+same state always produces the same bytes and a crash never leaves half a file.
+
+Provider config lives here without secrets: only provider, base URL and model.
+An unknown field is refused, so a stray API key cannot be persisted by accident.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+from collections.abc import Callable, Iterable
+from enum import Enum
+from pathlib import Path
+
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
+
+SCOPE_FILE = "scope.json"
+COVERAGE_FILE = "coverage.json"
+FINDINGS_FILE = "findings.json"
+
+_STRICT = ConfigDict(strict=True, extra="forbid")
+
+
+class LedgerError(RuntimeError):
+    """Unreadable or inconsistent ``.audit`` state."""
+
+
+class Severity(str, Enum):
+    CRITICAL = "critical"
+    HIGH = "high"
+    MEDIUM = "medium"
+    LOW = "low"
+    INFO = "info"
+
+
+def _sorted_unique(values: Iterable[str]) -> list[str]:
+    seen: list[str] = []
+    for value in values:
+        if value not in seen:
+            seen.append(value)
+    return sorted(seen)
+
+
+def _text(value: str) -> str:
+    if not value.strip():
+        raise ValueError("value must not be blank")
+    return value
+
+
+class ProviderConfig(BaseModel):
+    """LLM endpoint shape. No key, token or header field exists here."""
+
+    model_config = ConfigDict(**_STRICT, frozen=True)
+
+    provider: str = Field(min_length=1)
+    base_url: str | None = None
+    model: str | None = None
+
+    _provider_text = field_validator("provider")(_text)
+
+
+class Scope(BaseModel):
+    """What the run may touch: typed targets, detected tools, provider shape."""
+
+    model_config = ConfigDict(**_STRICT, validate_assignment=True)
+
+    targets: list[str] = Field(default_factory=list)
+    tools: list[str] = Field(default_factory=list)
+    provider: ProviderConfig | None = None
+
+    @field_validator("targets", "tools")
+    @classmethod
+    def _sorted(cls, values: list[str]) -> list[str]:
+        for value in values:
+            _text(value)
+        return _sorted_unique(values)
+
+
+class Coverage(BaseModel):
+    """Checked versus pending files and endpoints, kept sorted and unique."""
+
+    model_config = ConfigDict(**_STRICT, validate_assignment=True)
+
+    checked: list[str] = Field(default_factory=list)
+    pending: list[str] = Field(default_factory=list)
+
+    @field_validator("checked", "pending")
+    @classmethod
+    def _sorted(cls, values: list[str]) -> list[str]:
+        for value in values:
+            _text(value)
+        return _sorted_unique(values)
+
+
+class Finding(BaseModel):
+    """One evidence-backed finding. ``endpoint`` xor ``file`` names the location."""
+
+    model_config = ConfigDict(**_STRICT, frozen=True)
+
+    id: str = Field(min_length=1)
+    severity: Severity
+    endpoint: str | None = None
+    file: str | None = None
+    evidence: str = Field(min_length=1)
+    root_cause: str = Field(min_length=1)
+    fix: str = Field(min_length=1)
+    confidence: float = Field(ge=0.0, le=1.0)
+
+    _id_text = field_validator("id")(_text)
+    _evidence_text = field_validator("evidence")(_text)
+    _root_cause_text = field_validator("root_cause")(_text)
+    _fix_text = field_validator("fix")(_text)
+
+    @field_validator("endpoint", "file")
+    @classmethod
+    def _location_text(cls, value: str | None) -> str | None:
+        return None if value is None else _text(value)
+
+    @model_validator(mode="after")
+    def _exactly_one_location(self) -> Finding:
+        if (self.endpoint is None) == (self.file is None):
+            raise ValueError("exactly one of endpoint or file is required")
+        return self
+
+
+_FINDINGS = TypeAdapter(list[Finding])
+
+
+def _dump(payload: object) -> str:
+    return json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+
+
+class Ledger:
+    """Loads or creates ``.audit/`` and persists every change atomically."""
+
+    def __init__(self, directory: Path) -> None:
+        self.dir = directory
+        self.scope = Scope()
+        self.coverage = Coverage()
+        self._findings: list[Finding] = []
+
+    @classmethod
+    def open(cls, directory: str | os.PathLike[str] = ".audit") -> Ledger:
+        path = Path(directory)
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise LedgerError(f"cannot create {path}: {exc}") from exc
+
+        ledger = cls(path)
+        ledger.scope = ledger._load_scope()
+        ledger.coverage = ledger._load_coverage()
+        ledger._findings = ledger._load_findings()
+        return ledger
+
+    @property
+    def findings(self) -> tuple[Finding, ...]:
+        return tuple(self._findings)
+
+    def pending(self) -> list[str]:
+        return list(self.coverage.pending)
+
+    # -- mutations ---------------------------------------------------------
+
+    def set_scope(self, scope: Scope) -> None:
+        if not isinstance(scope, Scope):
+            raise TypeError("scope must be a Scope")
+        self.scope = scope
+        self.save()
+
+    def mark_checked(self, item: str) -> None:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError("checked item must be a non-empty string")
+        checked = [*self.coverage.checked, item]
+        pending = [value for value in self.coverage.pending if value != item]
+        self.coverage = Coverage(checked=checked, pending=pending)
+        self.save()
+
+    def add_finding(self, finding: Finding) -> None:
+        if not isinstance(finding, Finding):
+            raise TypeError("finding must be a Finding")
+        if any(existing.id == finding.id for existing in self._findings):
+            raise LedgerError(f"duplicate finding id: {finding.id}")
+        self._findings = sorted([*self._findings, finding], key=lambda item: item.id)
+        self.save()
+
+    # -- persistence -------------------------------------------------------
+
+    def save(self) -> None:
+        """Validate every payload, then write. A bad payload touches no file."""
+        scope_text = self._render(
+            SCOPE_FILE,
+            self.scope.model_dump(mode="json", warnings=False),
+            Scope.model_validate_json,
+        )
+        coverage_text = self._render(
+            COVERAGE_FILE,
+            self.coverage.model_dump(mode="json", warnings=False),
+            Coverage.model_validate_json,
+        )
+        findings_text = self._render(
+            FINDINGS_FILE,
+            [finding.model_dump(mode="json", warnings=False) for finding in self._findings],
+            _FINDINGS.validate_json,
+        )
+        self._write_text(SCOPE_FILE, scope_text)
+        self._write_text(COVERAGE_FILE, coverage_text)
+        self._write_text(FINDINGS_FILE, findings_text)
+
+    def _render(
+        self,
+        name: str,
+        payload: object,
+        validate: Callable[[str], object],
+    ) -> str:
+        try:
+            text = _dump(payload)
+            validate(text)
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise LedgerError(f"refusing to write {name}: state does not round-trip: {exc}") from exc
+        return text
+
+    def _atomic_write(self, name: str, payload: object) -> None:
+        self._write_text(name, _dump(payload))
+
+    def _write_text(self, name: str, data: str) -> None:
+        target = self.dir / name
+        temporary: str | None = None
+        try:
+            descriptor, temporary = tempfile.mkstemp(
+                dir=str(self.dir), prefix=f".{name}.", suffix=".tmp"
+            )
+            with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, target)
+        except OSError as exc:
+            if temporary is not None:
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
+            raise LedgerError(f"cannot write {target}: {exc}") from exc
+
+    # -- loading (missing files adopt defaults) ----------------------------
+
+    def _read(self, name: str) -> str | None:
+        path = self.dir / name
+        if not path.exists():
+            return None
+        try:
+            return path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise LedgerError(f"cannot read {path}: {exc}") from exc
+
+    def _load_scope(self) -> Scope:
+        text = self._read(SCOPE_FILE)
+        if text is None:
+            scope = Scope()
+            self._atomic_write(SCOPE_FILE, scope.model_dump(mode="json"))
+            return scope
+        try:
+            return Scope.model_validate_json(text)
+        except ValidationError as exc:
+            raise LedgerError(f"invalid {SCOPE_FILE}: {exc}") from exc
+
+    def _load_coverage(self) -> Coverage:
+        text = self._read(COVERAGE_FILE)
+        if text is None:
+            coverage = Coverage()
+            self._atomic_write(COVERAGE_FILE, coverage.model_dump(mode="json"))
+            return coverage
+        try:
+            return Coverage.model_validate_json(text)
+        except ValidationError as exc:
+            raise LedgerError(f"invalid {COVERAGE_FILE}: {exc}") from exc
+
+    def _load_findings(self) -> list[Finding]:
+        text = self._read(FINDINGS_FILE)
+        if text is None:
+            self._atomic_write(FINDINGS_FILE, [])
+            return []
+        try:
+            return list(_FINDINGS.validate_json(text))
+        except ValidationError as exc:
+            raise LedgerError(f"invalid {FINDINGS_FILE}: {exc}") from exc

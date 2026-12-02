@@ -106,13 +106,23 @@ argparse, so `typer`, `rich`, `click` and `pygments` are absent.
 * Token guard: track input/output tokens from response metadata each turn. On `--max-cost` or
   `--max-turns`, hard-stop and save session state.
 
-### C. `scope_guard.py` and `executor.py` — safety and execution
+### C. `scope_guard.py`, `sandbox.py` and `executor.py` — safety and execution
 
-* Scope lock: reject any action targeting a domain/IP outside the `--url` allowlist or a path outside
-  `--repo`.
+* Two layers. `ScopeGuard` decides *whether* a command may run: exact `--url` allowlist, argv URL/IP
+  tokens, and path operands that must resolve inside `--repo` or an explicit root; a relative
+  operand resolves against `--repo`, the base the child runs in. `sandbox.py`
+  decides what the running process can *touch*: bubblewrap gives it read-only `/usr`, `/bin`, `/sbin`,
+  `/lib`, `/lib64` and `/etc`, a private `/tmp`, a read-only `repo`, and exactly one writable mount,
+  `.audit`. The audit bind is mounted after the read-only repo, so a `.audit` nested inside the
+  repo stays writable; a run whose `audit_dir` equals `repo` is refused. No network namespace
+  unless the command was confirmed as a network command.
+* Confinement is kernel-enforced and always reported: `Result.confined` is true only when `bwrap`
+  ran. On a platform without bubblewrap the executor falls back to the guard alone and marks the
+  result `confined=False` with a reason; `sandbox=False` is reported the same way, never silently.
 * No shell injection: every CLI call is `subprocess.run(args_list, shell=False, timeout=60)`.
 * HumanGate: print active network commands in yellow and wait for `[y/N]`. Config may pre-approve only
-  statically declared read-only local commands.
+  statically declared read-only local commands. The gate itself is headless: it calls an injected
+  `confirm` callable and refuses when none is supplied; the CLI renders the prompt.
 * Log truncator: save full raw stdout to `.audit/logs/<tool>_<timestamp>.log`, trim noise, send only
   high-signal summaries to the LLM.
 
@@ -158,6 +168,7 @@ native-audit/
 │       ├── llm.py              # httpx LLM client + token tracker
 │       ├── registry.py         # shutil.which() tool & browser detector
 │       ├── scope_guard.py      # Allowlist & command sanitizer
+│       ├── sandbox.py          # Bubblewrap confinement (kernel-enforced)
 │       ├── executor.py         # Safe subprocess runner + HumanGate + truncator
 │       ├── browser_bridge.py   # CDP websocket client for local Chromium/Brave
 │       ├── session.py          # Auth cookies/headers + HAR parser
@@ -170,6 +181,9 @@ native-audit/
 │           └── sarif.py        # Generates CI/CD SARIF JSON
 └── tests/
     ├── test_scope_guard.py
+    ├── test_sandbox.py
+    ├── test_executor.py
+    ├── test_ledger.py
     └── test_registry.py
 ```
 
@@ -209,6 +223,10 @@ Copied from `NOW.md`; that file stays authoritative while the lab is in the incu
 
 - Targets: only what the user names — `--repo` (read-only) and hosts in the explicit `--url`
   allowlist.
+- Unconfirmed commands run with no network namespace: no socket can leave the process, enforced by
+  the kernel and not by argv rules.
+- Inside the sandbox `--repo` is read-only and `.audit` is the only writable mount; a host without
+  bubblewrap falls back to the guard alone and reports `confined=False`.
 - Out of scope by design: discovery outside the allowlist, brute force, credential reuse,
   exploitation, persistence. Findings carry proof, never a weapon.
 - First live runs: localhost and our own lab apps. Any real-world host needs Daniel's dated scope
