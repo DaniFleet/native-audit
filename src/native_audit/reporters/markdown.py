@@ -62,6 +62,10 @@ def render_report(
             f"### {index}. {finding.severity.value.upper()} — `{finding.endpoint}`",
             "",
             f"**Evidence:** `{finding.evidence}`",
+        ]
+        if finding.live is not None:
+            lines += ["", f"**Live:** {finding.live}"]
+        lines += [
             "",
             f"**Root cause:** {finding.root_cause}",
             "",

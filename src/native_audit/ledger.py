@@ -114,6 +114,11 @@ class Finding(BaseModel):
     ``bug_class`` is part of the identity: a resumed run re-verifies a route
     whose finding was written before a crash, and the same location with the
     same class is the same finding.
+
+    ``live`` is the one-line probe observation that stood beside the verdict
+    (status, elapsed, kept headers), or the probe's note for a route it did not
+    send. It is optional so a finding from a run without ``--probe`` still
+    loads and writes exactly as before.
     """
 
     model_config = ConfigDict(**_STRICT, frozen=True)
@@ -127,6 +132,7 @@ class Finding(BaseModel):
     root_cause: str = Field(min_length=1)
     fix: str = Field(min_length=1)
     confidence: float = Field(ge=0.0, le=1.0)
+    live: str | None = None
 
     _id_text = field_validator("id")(_text)
     _bug_class_text = field_validator("bug_class")(_text)
@@ -134,7 +140,7 @@ class Finding(BaseModel):
     _root_cause_text = field_validator("root_cause")(_text)
     _fix_text = field_validator("fix")(_text)
 
-    @field_validator("endpoint", "file")
+    @field_validator("endpoint", "file", "live")
     @classmethod
     def _location_text(cls, value: str | None) -> str | None:
         return None if value is None else _text(value)

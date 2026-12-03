@@ -92,6 +92,12 @@ def _egress_line(endpoint, files: int, skipped: int, code_chars: int) -> str:  #
 
 def scan(args: argparse.Namespace) -> int:
     """Audit one repo and one allowlisted URL."""
+    if args.probe_only and not args.probe:
+        print("scan refused: --probe-only needs --probe", file=sys.stderr)
+        return 2
+    if args.max_requests < 1:
+        print("scan refused: --max-requests must be >= 1", file=sys.stderr)
+        return 2
     return _audit(
         repository=args.repo,
         url=args.url,
@@ -100,6 +106,9 @@ def scan(args: argparse.Namespace) -> int:
         max_turns=args.max_turns,
         max_cost=args.max_cost,
         workers=args.workers,
+        probe_enabled=args.probe or args.probe_only,
+        probe_only=args.probe_only,
+        max_requests=args.max_requests,
     )
 
 
@@ -142,11 +151,15 @@ def _audit(
     max_turns: int,
     max_cost: float | None,
     workers: int,
+    probe_enabled: bool = False,
+    probe_only: bool = False,
+    max_requests: int = 50,
 ) -> int:
-    """Guard, sandbox check, ledger, Hunter, Skeptic, report.
+    """Guard, routes, optional live probe, sandbox check, ledger, Hunter, report.
 
     The one body shared by ``scan`` and ``resume``: a stored scope that matches
     this target resumes, and the ledger dispatches only its pending routes.
+    ``probe_only`` stops after the probe: no provider, no ledger, no report.
     """
     from . import sandbox
     from .ledger import Coverage, Ledger, ProviderConfig, Scope
@@ -204,6 +217,17 @@ def _audit(
         else "no bubblewrap: tool commands would fall back to the guard (confined=False)"
     )
 
+    routes = extract_routes(repo)
+    target = decision.value or url
+
+    if probe_only:
+        # Nothing after the probe: no provider, key, model, ledger or report.
+        if not routes:
+            print(f"scan refused: no routes found under {repository}", file=sys.stderr)
+            return 2
+        _print_probe_table(_probe(routes, target, workers=workers, max_requests=max_requests))
+        return 0
+
     try:
         provider_name = (provider or "ollama").strip().lower()
         env_provider = (os.environ.get("NATIVE_AUDIT_LLM_PROVIDER") or "").strip().lower()
@@ -260,7 +284,6 @@ def _audit(
             )
             return 2
 
-    routes = extract_routes(repo)
     if not routes:
         print(f"scan refused: no routes found under {repository}", file=sys.stderr)
         return 2
@@ -296,6 +319,20 @@ def _audit(
             file=sys.stderr,
         )
         return 2
+    if probe_enabled and routes:
+        # After the scope check: a refused directory must not touch the target.
+        _probe_scan(
+            routes,
+            target,
+            audit_path,
+            workers=workers,
+            max_requests=max_requests,
+        )
+    # One read of the recorded evidence. A resumed scan without ``--probe`` still
+    # uses what the target already answered, and no route is probed twice.
+    from .prober import PROBE_FILE, evidence_for, load_results
+
+    recorded_probe = load_results(audit_path / PROBE_FILE)
     ledger.set_scope(
         Scope(
             targets=[decision.value or url, repo],
@@ -363,7 +400,12 @@ def _audit(
                 ledger.mark_checked(route.label)
                 continue
             for candidate in outcome.candidates:
-                verification = verifier.verify(route, candidate, f"F-{next_id:03d}")
+                verification = verifier.verify(
+                    route,
+                    candidate,
+                    f"F-{next_id:03d}",
+                    probe=evidence_for(recorded_probe, route, decision.value or url),
+                )
                 if verification.finding is not None:
                     kept_id = ledger.add_finding(verification.finding)
                     if kept_id != verification.finding.id:
@@ -417,6 +459,64 @@ def _audit(
     return 0
 
 
+def _probe(routes, base_url: str, *, workers: int, max_requests: int):  # noqa: ANN001, ANN202 - Route/ProbeResult lazily imported
+    """One GET per probeable route, in scope, under the cap."""
+    from .prober import probe as probe_routes
+
+    return probe_routes(routes, base_url, workers=workers, max_requests=max_requests)
+
+
+def _probe_scan(
+    routes,  # noqa: ANN001 - Route lazily imported
+    base_url: str,
+    audit_path: Path,
+    *,
+    workers: int,
+    max_requests: int,
+) -> None:
+    """Probe the routes with no contact yet and merge them into ``probe.json``.
+
+    A route already contacted keeps its recorded result: the file is the
+    evidence, so a resume must not send that request twice.
+    """
+    from .prober import PROBE_FILE, evidence_for, load_results, write_results
+
+    recorded = load_results(audit_path / PROBE_FILE)
+    fresh = [route for route in routes if evidence_for(recorded, route, base_url) is None]
+    print(
+        f"probe: {len(fresh)} routes on {base_url} "
+        f"(GET only, {workers} workers, {max_requests} requests max)"
+    )
+    results = _probe(fresh, base_url, workers=workers, max_requests=max_requests)
+    skipped = sum(1 for result in results if result.note is not None)
+    if skipped:
+        print(f"probe: {skipped} skipped (no GET | needs a value | cap)")
+    merged = dict(recorded)
+    for result in results:
+        merged[result.route] = result
+    write_results(
+        audit_path / PROBE_FILE,
+        [merged[route.label] for route in routes],
+    )
+
+
+def _print_probe_table(results) -> None:  # noqa: ANN001 - ProbeResult lazily imported
+    """One aligned line per route: label, status or note, elapsed ms."""
+    rows = [
+        (
+            result.route,
+            str(result.status)
+            if result.status is not None
+            else result.note or result.error or "no response",
+            f"{result.elapsed_ms:.0f}ms",
+        )
+        for result in results
+    ]
+    widths = [max(len(row[index]) for row in rows) for index in range(3)] if rows else []
+    for row in rows:
+        print("  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip())
+
+
 def _fatal(reason: str) -> bool:
     return is_budget_stop(reason)
 
@@ -441,7 +541,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     scan_cmd.add_argument("--max-turns", type=int, default=12, help="Hard LLM turn cap (default 12).")
     scan_cmd.add_argument("--max-cost", type=float, default=None, help="Hard USD cap, estimated.")
-    scan_cmd.add_argument("--workers", type=int, default=4, help="Hunter threads (default 4).")
+    scan_cmd.add_argument("--workers", type=int, default=4, help="Hunter and probe threads (default 4).")
+    scan_cmd.add_argument(
+        "--probe",
+        action="store_true",
+        help="GET each in-scope route once before the audit; opt-in live egress.",
+    )
+    scan_cmd.add_argument(
+        "--probe-only",
+        action="store_true",
+        help="Only run the probe and print its table; also needs --probe.",
+    )
+    scan_cmd.add_argument(
+        "--max-requests", type=int, default=50, help="Live probe request cap (default 50)."
+    )
     scan_cmd.add_argument(
         "--audit-dir", default=None, help="Ledger and report directory (default REPO/.audit)."
     )

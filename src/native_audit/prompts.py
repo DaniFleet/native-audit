@@ -39,6 +39,8 @@ REPAIR = (
     "Reply again with JSON only, no prose and no code fence."
 )
 
+LIVE_NOT_PROBED = "Live response: not probed"
+
 
 def hunter_messages(
     *, method_text: str, path: str, file: str, line: int, excerpt: str
@@ -68,6 +70,7 @@ def skeptic_messages(
     file: str,
     candidate_summary: str,
     excerpt: str,
+    live: str = LIVE_NOT_PROBED,
 ) -> list[dict[str, str]]:
     return [
         {
@@ -79,6 +82,13 @@ def skeptic_messages(
                 "```python\n"
                 f"{excerpt}\n"
                 "```\n\n"
+                "Live evidence for this route, observed by the scanner (you did "
+                "not send it):\n"
+                f"{live}\n\n"
+                "A live status that contradicts the claim (401, 403, 404, 5xx, or "
+                "a body that already shows the input escaped) is a disproof: say "
+                "so in verdict, and do not repeat the code-level claim as if the "
+                "response agreed.\n\n"
                 "Decide. Evidence must be copied verbatim from the excerpt above, "
                 "without line numbers. If the excerpt already contains a guard or "
                 "escape that defeats the claim, answer false_positive.\n"

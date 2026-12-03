@@ -145,6 +145,12 @@ argparse, so `typer`, `rich`, `click` and `pygments` are absent.
 3. Skeptic phase: a second adversarial prompt tries to *disprove* each candidate by checking actual
    middleware/sanitization in code or live header/status evidence. Only evidence-backed findings
    survive.
+4. Optional live probe (`--probe`, off by default): one GET per static route under `--url`, in scope
+   and under a request cap, so a claim can be confronted with a real response. GET only; a templated
+   or parameterised path is skipped rather than guessed; a redirect is recorded and never followed;
+   no proxy from the environment; results land in `.audit/probe.json` and are reused by a resumed
+   run. `--probe-only` prints the table with no model, key or ledger, so the probe can be proven
+   against a lab target for free.
 
 ### F. `ledger.py` and `reporters/` — resumable memory and CI output
 
@@ -152,7 +158,8 @@ argparse, so `typer`, `rich`, `click` and `pygments` are absent.
   * `scope.json` — target, active tools, auth config.
   * `coverage.json` — files/endpoints checked vs. pending; supports `native-audit resume` after
     `Ctrl+C`.
-  * `findings.json` — validated Pydantic objects.
+  * `findings.json` — validated Pydantic objects; a finding may carry one `live` line, the
+    observed status and evidence head that confronted its claim.
 * Resume is a property of the directory, not a flag: `scope.json` carries the `url` and `repo` that
   own it. A scan against that same target dispatches only the routes still pending; a different url
   or repo is refused before any model call. A route is written as checked only after its finding or

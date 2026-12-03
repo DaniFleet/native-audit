@@ -27,6 +27,7 @@ from .orchestrator import (
     strip_fence,
 )
 from .prompts import REPAIR, SKEPTIC_SYSTEM, skeptic_messages
+from .prober import ProbeResult, live_block, live_line
 
 _LINE_NUMBER_RE = re.compile(r"^\s*\d+\s*:\s?")
 
@@ -76,7 +77,13 @@ class Verifier:
         self.client = client
         self.repo = Path(repo)
 
-    def verify(self, route: Route, candidate: Candidate, finding_id: str) -> Verification:
+    def verify(
+        self,
+        route: Route,
+        candidate: Candidate,
+        finding_id: str,
+        probe: ProbeResult | None = None,
+    ) -> Verification:
         excerpt = excerpt_for(route, self.repo)
         summary = (
             f"- class: {candidate.bug_class}\n"
@@ -90,6 +97,7 @@ class Verifier:
             file=route.file,
             candidate_summary=summary,
             excerpt=excerpt,
+            live=live_block(probe),
         )
         reply, reason = self._ask(messages)
         if reply is None:
@@ -130,6 +138,7 @@ class Verifier:
             root_cause=_single_line(verdict.root_cause),
             fix=_single_line(verdict.fix),
             confidence=0.9,
+            live=live_line(probe),
         )
         return Verification(finding=finding)
 

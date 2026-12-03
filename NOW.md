@@ -8,9 +8,11 @@ Status: 🟡 Incubator — Sprint 3 ACCEPTED and committed `fb43a1a`: Hunter/Ske
 live on a seeded stdlib target: 5 routes, 3/3 known bugs, 0 false positives, 8
 turns. Reviewer FAIL open on stop-reason wording; Daniel accepted the slice.
 M-04 (resume, unique finding ids, `native-audit resume`) passed review
-(round 3, PASS WITH FINDINGS) and is committed `356e3ef`: 205 tests.
+(round 3, PASS WITH FINDINGS) and is committed `356e3ef`. M-05 (read-only live probe) is in
+progress, uncommitted: module, CLI wiring and live evidence on the
+finding, 235 tests.
 
-Next action: the Sprint 4 question (CDP browser bridge, HAR/JWT session, SARIF).
+Next action: M-05 review, then the Sprint 4 remainder (HAR/JWT sessions, CDP bridge, SARIF).
 Nothing is pending a commit.
 
 ## What works
@@ -19,7 +21,7 @@ Nothing is pending a commit.
 - `.venv/bin/native-audit --version` → `native-audit 0.0.1`.
 - `.venv/bin/native-audit doctor` → tool/browser table, LLM endpoint, localhost-only Ollama probe.
   Exits 0 when Ollama is down and says so; installs nothing.
-- `.venv/bin/pytest -q` → `205 passed` (no external network: `httpx.MockTransport`,
+- `.venv/bin/pytest -q` → `235 passed` (no external network: `httpx.MockTransport`,
   registry tested against a fake PATH directory; the sandbox tests start a loopback listener
   and prove a confined local run cannot reach it).
 - Scope lock (`scope_guard.py`): exact `--url` scheme+host+port and `--repo` real-path allowlist;
@@ -64,6 +66,24 @@ Nothing is pending a commit.
   12 tests in `tests/test_cli_resume.py`. `bug_class` is required, so a pre-M-04 `.audit` no
   holding pre-M-04 findings no longer loads (an empty `findings.json` still opens) — the old
   `lab-target/.audit` is a gitignored Sprint 3 artifact; delete it rather than migrate.
+- Live probe (`M-05`, uncommitted, opt-in `--probe`): one GET per static route under `--url`,
+  in scope and under a request cap, so a finding can be checked against a real response. GET only;
+  a route with a template marker or a query string is skipped (`needs a value`) because inventing a
+  parameter is active testing; a redirect is recorded and never followed; `trust_env=False` so a
+  proxy in the environment cannot carry a request off the host; at most `--workers` in flight and
+  `--max-requests` total (default 50) with a minimum start spacing. Results go to `.audit/probe.json`
+  (atomic, byte-identical on rewrite) and a resumed scan reuses a recorded route instead of
+  re-requesting it. `--probe-only` prints the table and exits without a provider, key or ledger.
+  Live check on `lab-target`: 5 routes, `/admin` 200, `/health` 200, `/invoice` 400 (needs an id),
+  `/login` 200, `/search` 200. The Skeptic prompt always carries a `Live response:` block — status,
+  kept headers and a 300-char body head, or `not sent (<note>)`, or `not probed` — and a disproving
+  status (401, 403, 404, 5xx) must be stated in the verdict; `real` still needs the verbatim code
+  excerpt, so a 200 alone cannot create a finding. The finding carries one `live` line, printed as
+  `**Live:**` under its evidence; a cached row is used only for the same origin and path, and a skip note vetoes a
+  contradictory status.
+  Live run on `lab-target`: 3/3 kept, 0 dropped, 8 turns
+  (~$0.0020), `Live: 200` on `/admin`, `Live: 400` on `/invoice` — the report states what answered,
+  not what the claim wished.
 - Target read-only: the scan reads `*.py` under `--repo` only; reads are refused on non-regular
   files (FIFO, socket, device), multi-link files, symlinks at open and any open fd outside
   `--repo`; each refusal is counted as skipped and a FIFO open never blocks. A filesystem race outside those checks cannot be excluded. The audit dir is
