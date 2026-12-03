@@ -124,6 +124,7 @@ class Verifier:
         finding = Finding(
             id=finding_id,
             severity=verdict.severity or candidate.severity,
+            bug_class=candidate.bug_class,
             endpoint=route.label,
             evidence=_single_line(verdict.evidence),
             root_cause=_single_line(verdict.root_cause),

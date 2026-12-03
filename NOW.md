@@ -3,14 +3,15 @@
 Index: `native-audit` — lean, Docker-free grey-box security audit agent (Python 3.11+;
 `httpx`, `pydantic`, `websockets`, CLI on argparse; host tools found with `shutil.which`).
 
-Status: 🟡 Incubator — Sprint 3 ACCEPTED (2026-12-03) with residuals: Hunter/Skeptic loop
+Status: 🟡 Incubator — Sprint 3 ACCEPTED and committed `fb43a1a`: Hunter/Skeptic loop
 (`orchestrator.py`, `verifier.py`, `reporters/markdown.py`, `cli.py scan`) proven
 live on a seeded stdlib target: 5 routes, 3/3 known bugs, 0 false positives, 8
-turns. 193 tests. Reviewer FAIL open on stop-reason wording; Daniel accepted the
-slice. Commit is pending Daniel's go and will carry its hash here when it lands.
+turns. Reviewer FAIL open on stop-reason wording; Daniel accepted the slice.
+M-04 (resume, unique finding ids, `native-audit resume`) passed review
+(round 3, PASS WITH FINDINGS): 205 tests.
 
-Next action: commit on Daniel's go, then the Sprint 4 question (CDP browser
-bridge, HAR/JWT session, SARIF). Nothing is committed yet.
+Next action: Sprint 4 question (CDP browser bridge, HAR/JWT session, SARIF). M-04
+commits on Daniel's go.
 
 ## What works
 
@@ -18,7 +19,7 @@ bridge, HAR/JWT session, SARIF). Nothing is committed yet.
 - `.venv/bin/native-audit --version` → `native-audit 0.0.1`.
 - `.venv/bin/native-audit doctor` → tool/browser table, LLM endpoint, localhost-only Ollama probe.
   Exits 0 when Ollama is down and says so; installs nothing.
-- `.venv/bin/pytest -q` → `193 passed` (no external network: `httpx.MockTransport`,
+- `.venv/bin/pytest -q` → `205 passed` (no external network: `httpx.MockTransport`,
   registry tested against a fake PATH directory; the sandbox tests start a loopback listener
   and prove a confined local run cannot reach it).
 - Scope lock (`scope_guard.py`): exact `--url` scheme+host+port and `--repo` real-path allowlist;
@@ -53,6 +54,16 @@ bridge, HAR/JWT session, SARIF). Nothing is committed yet.
   prints one egress line (host, files, characters, no code) before the first model call. Groq uses
   `GROQ_API_KEY` from the environment only, model `NATIVE_AUDIT_MODEL` (default
   `openai/gpt-oss-120b`) and a live `/models` check.
+- Resume (`M-04`, uncommitted): `scope.json` carries typed `url`/`repo`; a `scan` whose ledger
+  matches dispatches only pending routes and keeps every earlier finding, a mismatch exits 2 with
+  the stored target named and no request spent, and `native-audit resume` replays the stored target
+  and provider. A route turns `checked` only after its finding or drop is on disk, so a crash
+  re-hunts it rather than losing it. Finding ids are `max + 1`, and a repeated verdict for the same
+  location and `bug_class` returns the stored id (`kept existing F-NNN`) instead of duplicating;
+  a differing re-verdict keeps the reported finding and records the changed fields as a drop note.
+  12 tests in `tests/test_cli_resume.py`. `bug_class` is required, so a pre-M-04 `.audit` no
+  holding pre-M-04 findings no longer loads (an empty `findings.json` still opens) — the old
+  `lab-target/.audit` is a gitignored Sprint 3 artifact; delete it rather than migrate.
 - Target read-only: the scan reads `*.py` under `--repo` only; reads are refused on non-regular
   files (FIFO, socket, device), multi-link files, symlinks at open and any open fd outside
   `--repo`; each refusal is counted as skipped and a FIFO open never blocks. A filesystem race outside those checks cannot be excluded. The audit dir is
@@ -85,14 +96,17 @@ bridge, HAR/JWT session, SARIF). Nothing is committed yet.
 
 ## Open
 
-- Sprint 3 is accepted with residuals; reviewer FAIL open on stop-reason wording. No commit yet —
-  pending Daniel's go.
+- Sprint 3 is committed (`fb43a1a`) and accepted with residuals; reviewer FAIL open on
+  stop-reason wording.
 - Residual risks: a filesystem race outside the read checks cannot be excluded; a provider
   reporting more than its bound can push one call past `--max-cost` (the run stops at once);
   non-Linux fallback unexercised; read-only `/usr` and `/etc` visible in the sandbox; admitted git
   subcommands honour repo textconv; hosted `.py` excerpts may include secrets; prompt portability
   beyond `openai/gpt-oss-120b` unproven.
-- `resume` is not implemented; a second scan into the same `.audit` can collide on finding ids.
+- Resume is implemented (M-04, uncommitted): a `scan` into a `.audit` with the same url and repo
+  dispatches only pending routes; a different target is refused before any model call and names the
+  stored one. Findings take ids from a max+1 counter, so a second run cannot reuse `F-001`. Open
+  edge: rescanning the same target after a fix keeps the old findings — use a new `--audit-dir`.
 - Live-run incident: without `NATIVE_AUDIT_LLM_PROVIDER=groq` the first invocation refused
   `no model set` before any turn (0 spend). The provider now comes from `--provider` only.
 - Hosted egress is explicit (Daniel, 2026-12-03): provider comes from `--provider` only, default

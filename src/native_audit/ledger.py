@@ -80,6 +80,8 @@ class Scope(BaseModel):
     targets: list[str] = Field(default_factory=list)
     tools: list[str] = Field(default_factory=list)
     provider: ProviderConfig | None = None
+    url: str | None = None
+    repo: str | None = None
 
     @field_validator("targets", "tools")
     @classmethod
@@ -107,12 +109,18 @@ class Coverage(BaseModel):
 
 
 class Finding(BaseModel):
-    """One evidence-backed finding. ``endpoint`` xor ``file`` names the location."""
+    """One evidence-backed finding. ``endpoint`` xor ``file`` names the location.
+
+    ``bug_class`` is part of the identity: a resumed run re-verifies a route
+    whose finding was written before a crash, and the same location with the
+    same class is the same finding.
+    """
 
     model_config = ConfigDict(**_STRICT, frozen=True)
 
     id: str = Field(min_length=1)
     severity: Severity
+    bug_class: str = Field(min_length=1)
     endpoint: str | None = None
     file: str | None = None
     evidence: str = Field(min_length=1)
@@ -121,6 +129,7 @@ class Finding(BaseModel):
     confidence: float = Field(ge=0.0, le=1.0)
 
     _id_text = field_validator("id")(_text)
+    _bug_class_text = field_validator("bug_class")(_text)
     _evidence_text = field_validator("evidence")(_text)
     _root_cause_text = field_validator("root_cause")(_text)
     _fix_text = field_validator("fix")(_text)
@@ -149,7 +158,8 @@ class Ledger:
 
     def __init__(self, directory: Path) -> None:
         self.dir = directory
-        self.scope = Scope()
+        self._scope = Scope()
+        self._has_scope = False
         self.coverage = Coverage()
         self._findings: list[Finding] = []
 
@@ -162,10 +172,20 @@ class Ledger:
             raise LedgerError(f"cannot create {path}: {exc}") from exc
 
         ledger = cls(path)
-        ledger.scope = ledger._load_scope()
+        ledger._scope, ledger._has_scope = ledger._load_scope()
         ledger.coverage = ledger._load_coverage()
         ledger._findings = ledger._load_findings()
         return ledger
+
+    @property
+    def scope(self) -> Scope | None:
+        """The stored scope, or ``None`` when no ``scope.json`` was there at open."""
+        return self._scope if self._has_scope else None
+
+    @scope.setter
+    def scope(self, value: Scope) -> None:
+        self._scope = value
+        self._has_scope = True
 
     @property
     def findings(self) -> tuple[Finding, ...]:
@@ -173,6 +193,20 @@ class Ledger:
 
     def pending(self) -> list[str]:
         return list(self.coverage.pending)
+
+    def next_id(self) -> int:
+        """One above the highest numeric ``F-NNN`` id already in the ledger.
+
+        Monotonic, not ``len(findings) + 1``: a resumed ledger may have a gap
+        (a pruned or hand-edited finding), and a reused id would either be a
+        duplicate or an id an earlier finding already used.
+        """
+        highest = 0
+        for finding in self._findings:
+            digits = finding.id.removeprefix("F-")
+            if digits.isdigit():
+                highest = max(highest, int(digits))
+        return highest + 1
 
     # -- mutations ---------------------------------------------------------
 
@@ -202,13 +236,42 @@ class Ledger:
         )
         self.save()
 
-    def add_finding(self, finding: Finding) -> None:
+    def add_finding(self, finding: Finding) -> str:
+        """Add a finding and return its id, or return the id already stored.
+
+        A crashed run can leave a finding on disk whose route is still pending,
+        because ``mark_checked`` runs after the write. Resuming re-verifies that
+        route, so the same location (``endpoint`` xor ``file``) and the same
+        ``bug_class`` must not add a second finding: the existing id comes back.
+        A different ``bug_class`` at the same location is a new finding. A
+        re-verification that disagrees about severity, evidence or fix keeps the
+        stored finding, because it is already reported, and records the
+        difference as a drop note so nothing is lost silently. A reused id with
+        different content at a different location raises.
+        """
         if not isinstance(finding, Finding):
             raise TypeError("finding must be a Finding")
+        for existing in self._findings:
+            if (
+                existing.endpoint == finding.endpoint
+                and existing.file == finding.file
+                and existing.bug_class == finding.bug_class
+            ):
+                before = existing.model_dump(exclude={"id"}, mode="json", warnings=False)
+                after = finding.model_dump(exclude={"id"}, mode="json", warnings=False)
+                changed = sorted(name for name in before if before[name] != after[name])
+                if changed:
+                    place = existing.endpoint or existing.file or "?"
+                    self.record_drop(
+                        f"{place} [{existing.bug_class}]: superseded verdict ignored "
+                        f"(differs: {', '.join(changed)})"
+                    )
+                return existing.id
         if any(existing.id == finding.id for existing in self._findings):
             raise LedgerError(f"duplicate finding id: {finding.id}")
         self._findings = sorted([*self._findings, finding], key=lambda item: item.id)
         self.save()
+        return finding.id
 
     # -- persistence -------------------------------------------------------
 
@@ -216,7 +279,7 @@ class Ledger:
         """Validate every payload, then write. A bad payload touches no file."""
         scope_text = self._render(
             SCOPE_FILE,
-            self.scope.model_dump(mode="json", warnings=False),
+            self._scope.model_dump(mode="json", warnings=False),
             Scope.model_validate_json,
         )
         coverage_text = self._render(
@@ -280,14 +343,15 @@ class Ledger:
         except OSError as exc:
             raise LedgerError(f"cannot read {path}: {exc}") from exc
 
-    def _load_scope(self) -> Scope:
+    def _load_scope(self) -> tuple[Scope, bool]:
+        """The stored scope and whether ``scope.json`` existed before this open."""
         text = self._read(SCOPE_FILE)
         if text is None:
             scope = Scope()
             self._atomic_write(SCOPE_FILE, scope.model_dump(mode="json"))
-            return scope
+            return scope, False
         try:
-            return Scope.model_validate_json(text)
+            return Scope.model_validate_json(text), True
         except ValidationError as exc:
             raise LedgerError(f"invalid {SCOPE_FILE}: {exc}") from exc
 

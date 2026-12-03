@@ -153,6 +153,12 @@ argparse, so `typer`, `rich`, `click` and `pygments` are absent.
   * `coverage.json` — files/endpoints checked vs. pending; supports `native-audit resume` after
     `Ctrl+C`.
   * `findings.json` — validated Pydantic objects.
+* Resume is a property of the directory, not a flag: `scope.json` carries the `url` and `repo` that
+  own it. A scan against that same target dispatches only the routes still pending; a different url
+  or repo is refused before any model call. A route is written as checked only after its finding or
+  drop is durable, so a crash re-hunts that route instead of losing it. Finding ids are monotonic
+  (`max + 1`), and a repeated verdict for the same location and `bug_class` returns the stored id
+  rather than adding a duplicate.
 * Outputs:
   * `REPORT.md` — summary, severity, evidence, root cause, and a ready-to-apply code/config fix.
   * `results.sarif` — SARIF v2.1.0, so results can feed a GitHub Actions security tab.

@@ -17,7 +17,7 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
-from native_audit.ledger import Ledger
+from native_audit.ledger import Coverage, Ledger
 from native_audit.llm import Endpoint, LLMClient, LimitExceeded
 from native_audit.orchestrator import (
     Orchestrator,
@@ -114,20 +114,24 @@ def test_parse_candidates_accepts_only_the_strict_shape() -> None:
         parse_candidates('[{"bug_class":"x","severity":"catastrophic","rationale":"r"}]')
 
 
-def test_invalid_json_is_retried_once_then_recorded_as_a_drop(tmp_path: Path) -> None:
+def test_invalid_json_is_retried_once_then_reported_for_a_drop(tmp_path: Path) -> None:
     _write(tmp_path, "app.py", "def handler():\n    return 'ok'\n")
     requests, transport = _transport(["not json", "still not json"])
     ledger = Ledger.open(tmp_path / ".audit")
+    ledger.coverage = Coverage(checked=[], pending=["GET /x"])
+    ledger.save()
     route = Route(path="/x", methods=("GET",), file="app.py", line=1, handler="handler")
 
     with LLMClient(ENDPOINT, transport=transport, max_turns=4) as client:
         result = Orchestrator(client, tmp_path, ledger, workers=1).run([route])
 
     assert len(requests) == 2
-    assert result.hunted[0].candidates == ()
-    assert ledger.pending() == []
-    assert ledger.coverage.checked == ["GET /x"]
-    assert any("invalid JSON after one retry" in reason for reason in ledger.coverage.dropped)
+    outcome = result.hunted[0]
+    assert outcome.candidates == ()
+    assert outcome.reason is not None and "invalid JSON after one retry" in outcome.reason
+    assert ledger.pending() == ["GET /x"], "the Hunter must not advance coverage"
+    assert ledger.coverage.checked == []
+    assert ledger.coverage.dropped == []
 
 
 class _CountingClient:
@@ -177,6 +181,8 @@ def test_budget_stop_sets_stopped_and_leaves_later_routes_unrun(tmp_path: Path) 
         Route(path=f"/r{index}", methods=("GET",), file="app.py", line=1, handler="handler")
         for index in range(4)
     ]
+    ledger.coverage = Coverage(pending=[route.label for route in routes])
+    ledger.save()
 
     class StoppingClient:
         def __init__(self) -> None:
@@ -195,6 +201,7 @@ def test_budget_stop_sets_stopped_and_leaves_later_routes_unrun(tmp_path: Path) 
     assert client.calls == 2, "only the two in-flight routes ran"
     assert len(result.hunted) == 2
     assert len(ledger.pending()) == 4, "stopped routes stay pending, not dropped"
+    assert ledger.coverage.checked == []
     assert ledger.coverage.dropped == []
 
 
@@ -234,6 +241,8 @@ def test_strongest_stop_reason_wins_regardless_of_arrival_order(
         Route(path=f"/r{index}", methods=("GET",), file="app.py", line=1, handler="handler")
         for index in range(3)
     ]
+    ledger.coverage = Coverage(pending=[route.label for route in routes])
+    ledger.save()
     reasons = {"stop": STOP_SPEND, "discard": STOP_DISCARD}
     client = _ordered_client(reasons[order[0]], reasons[order[1]])
 
@@ -270,6 +279,8 @@ def test_unclassified_limit_exceeded_is_still_a_stop(tmp_path: Path) -> None:
         Route(path=f"/r{index}", methods=("GET",), file="app.py", line=1, handler="handler")
         for index in range(3)
     ]
+    ledger.coverage = Coverage(pending=[route.label for route in routes])
+    ledger.save()
 
     class Client:
         def __init__(self) -> None:
@@ -285,6 +296,7 @@ def test_unclassified_limit_exceeded_is_still_a_stop(tmp_path: Path) -> None:
     assert len(result.hunted) == 2
     assert all(outcome.stop for outcome in result.hunted)
     assert len(ledger.pending()) == 3
+    assert ledger.coverage.checked == []
     assert ledger.coverage.dropped == [], "a limit is a stop, never a drop"
 
 
@@ -297,6 +309,8 @@ def test_stop_and_ordinary_failure_in_one_batch(tmp_path: Path) -> None:
         Route(path=f"/r{index}", methods=("GET",), file="app.py", line=1, handler="handler")
         for index in range(2)
     ]
+    ledger.coverage = Coverage(pending=[route.label for route in routes])
+    ledger.save()
 
     class Client:
         def __init__(self) -> None:
@@ -311,7 +325,12 @@ def test_stop_and_ordinary_failure_in_one_batch(tmp_path: Path) -> None:
     result = Orchestrator(Client(), repo, ledger, workers=2).run(routes)
 
     assert result.stopped == STOP_SPEND
-    assert any("invalid JSON" in drop for drop in ledger.coverage.dropped)
+    assert any(
+        outcome.reason and "invalid JSON" in outcome.reason
+        for outcome in result.hunted
+    ), "the ordinary failure is reported for the caller to drop"
+    assert ledger.coverage.dropped == []
+    assert len(ledger.pending()) == 2
 
 
 def test_max_turns_stop_beats_a_discard(tmp_path: Path) -> None:
@@ -339,14 +358,19 @@ def test_max_turns_is_never_overshot_by_parallel_hunters(tmp_path: Path) -> None
         Route(path=f"/r{index}", methods=("GET",), file="app.py", line=1, handler="handler")
         for index in range(4)
     ]
+    ledger.coverage = Coverage(pending=[route.label for route in routes])
+    ledger.save()
 
     with LLMClient(ENDPOINT, transport=transport, max_turns=2) as client:
         result = Orchestrator(client, tmp_path, ledger, workers=4).run(routes)
 
         assert client.turns == 2
     assert len(requests) == 2, "a parallel hunter made a call after the budget was spent"
-    assert len(ledger.coverage.checked) == 2
-    assert len(ledger.pending()) == 2
+    assert sum(1 for item in result.hunted if item.reason is None) == 2, (
+        "exactly two routes were hunted"
+    )
+    assert ledger.coverage.checked == [], "the Hunter never marks a route checked"
+    assert len(ledger.pending()) == 4
     assert result.stopped is not None and "max turns" in result.stopped
 
 

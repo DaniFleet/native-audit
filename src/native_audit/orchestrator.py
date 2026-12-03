@@ -2,8 +2,8 @@
 
 Routing is found first, never guessed: decorators, a ``path -> (methods,
 handler)`` table and explicit path comparisons in ``*.py`` files under the
-read-only ``--repo``. The ledger records each route as pending, then checked
-once its Hunter call returns.
+read-only ``--repo``. The Hunter only reports; coverage is the caller's call.
+A route becomes checked only after its verdict is durable, never at hunt time.
 
 Every candidate is opened with ``O_NOFOLLOW`` and checked: only a regular file
 with one link whose open fd resolves under the repository is read. Symlinks,
@@ -30,7 +30,7 @@ from typing import Any
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
-from .ledger import Coverage, Ledger, Severity
+from .ledger import Ledger, Severity
 from .llm import LLMClient, LLMError, LimitExceeded, is_budget_stop
 from .prompts import HUNTER_SYSTEM, REPAIR, hunter_messages
 
@@ -403,7 +403,11 @@ def http_reason(error: httpx.HTTPStatusError) -> str:
 
 
 class Orchestrator:
-    """Runs the Hunter phase over extracted routes and updates the ledger."""
+    """Runs the Hunter phase over the routes it is given.
+
+    It never writes coverage: the caller records the drop and marks a route
+    checked only after the verdict is durable.
+    """
 
     def __init__(
         self,
@@ -418,15 +422,14 @@ class Orchestrator:
         self.ledger = ledger
         self.workers = max(1, workers)
 
-    def run(self, routes: list[Route]) -> HunterResult:
-        labels = [route.label for route in routes]
-        checked = [item for item in self.ledger.coverage.checked if item in labels]
-        pending = [label for label in labels if label not in checked]
-        self.ledger.coverage = Coverage(checked=checked, pending=pending,
-                                         dropped=list(self.ledger.coverage.dropped))
-        self.ledger.save()
-
-        targets = [route for route in routes if route.label in pending]
+    def run(self, routes: list[Route], *, resume: bool = False) -> HunterResult:
+        if resume:
+            # A resumed ledger owns the queue: only its pending routes are
+            # dispatched, and a pending label with no route in the tree stays
+            # pending instead of being rewritten away.
+            targets = [route for route in routes if route.label in self.ledger.pending()]
+        else:
+            targets = list(routes)
         if not targets:
             return HunterResult(routes=routes, hunted=[])
 
@@ -456,10 +459,8 @@ class Orchestrator:
                         if stopped is None or _stop_rank(outcome.reason) > _stop_rank(stopped):
                             stopped = outcome.reason
                         continue  # budget stop: not a drop, the route stays pending
-                    if outcome.reason:
-                        self.ledger.record_drop(f"{route.label}: {outcome.reason}")
-                    if outcome.checked:
-                        self.ledger.mark_checked(route.label)
+                    # No coverage write here: a route is checked only after its
+                    # verdict (finding or drop) is on disk. The caller does it.
                 while queued and len(futures) < limit and stopped is None:
                     route = queued.pop(0)
                     futures[pool.submit(self._hunt, route)] = route

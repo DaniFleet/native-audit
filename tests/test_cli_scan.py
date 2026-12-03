@@ -69,7 +69,7 @@ class _HunterStub:
     def __init__(self, client, repo, ledger, *, workers=4) -> None:
         self.routes: list[object] = []
 
-    def run(self, routes):
+    def run(self, routes, *, resume=False):
         _HunterStub.calls += 1
         self.routes = list(routes)
         return HunterResult(routes=list(routes), hunted=[])
@@ -332,7 +332,7 @@ class _StoppedHunter:
     def __init__(self, client, repo, ledger, *, workers=4) -> None:
         pass
 
-    def run(self, routes):
+    def run(self, routes, *, resume=False):
         return HunterResult(
             routes=list(routes),
             hunted=[],
@@ -381,7 +381,7 @@ class _OneCandidateHunter:
     def __init__(self, client, repo, ledger, *, workers=4) -> None:
         pass
 
-    def run(self, routes):
+    def run(self, routes, *, resume=False):
         route = routes[0]
         candidate = Candidate(bug_class="xss", severity=Severity.HIGH, rationale="reflects input")
         return HunterResult(

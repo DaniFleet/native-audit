@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -90,7 +91,63 @@ def _egress_line(endpoint, files: int, skipped: int, code_chars: int) -> str:  #
 
 
 def scan(args: argparse.Namespace) -> int:
-    """Guard, sandbox check, ledger, Hunter, Skeptic, report."""
+    """Audit one repo and one allowlisted URL."""
+    return _audit(
+        repository=args.repo,
+        url=args.url,
+        provider=args.provider,
+        audit_dir=args.audit_dir,
+        max_turns=args.max_turns,
+        max_cost=args.max_cost,
+        workers=args.workers,
+    )
+
+
+def resume(args: argparse.Namespace) -> int:
+    """Continue the run recorded in --audit-dir, with its stored target."""
+    from .ledger import SCOPE_FILE, Ledger, LedgerError
+
+    audit_path = Path(args.audit_dir) if args.audit_dir else Path.cwd() / ".audit"
+    if not (audit_path / SCOPE_FILE).exists():
+        print(f"resume refused: no recorded target in {audit_path}", file=sys.stderr)
+        return 2
+    try:
+        ledger = Ledger.open(audit_path)
+    except LedgerError as exc:
+        print(f"resume refused: {exc}", file=sys.stderr)
+        return 2
+    stored = ledger.scope
+    if stored is None or stored.url is None or stored.repo is None:
+        print(f"resume refused: no recorded target in {audit_path}", file=sys.stderr)
+        return 2
+    return _audit(
+        repository=stored.repo,
+        url=stored.url,
+        provider=stored.provider.provider if stored.provider else None,
+        provider_config=stored.provider,
+        audit_dir=audit_path,
+        max_turns=args.max_turns,
+        max_cost=args.max_cost,
+        workers=4,
+    )
+
+
+def _audit(
+    *,
+    repository: str,
+    url: str,
+    provider: str | None,
+    provider_config: ProviderConfig | None = None,
+    audit_dir: str | os.PathLike[str] | None,
+    max_turns: int,
+    max_cost: float | None,
+    workers: int,
+) -> int:
+    """Guard, sandbox check, ledger, Hunter, Skeptic, report.
+
+    The one body shared by ``scan`` and ``resume``: a stored scope that matches
+    this target resumes, and the ledger dispatches only its pending routes.
+    """
     from . import sandbox
     from .ledger import Coverage, Ledger, ProviderConfig, Scope
     from .llm import (
@@ -113,17 +170,17 @@ def scan(args: argparse.Namespace) -> int:
     from .scope_guard import ScopeGuard
     from .verifier import Verifier
 
-    repo = os.path.realpath(args.repo)
+    repo = os.path.realpath(repository)
     if not os.path.isdir(repo):
-        print(f"scan refused: --repo {args.repo!r} is not a directory", file=sys.stderr)
+        print(f"scan refused: --repo {repository!r} is not a directory", file=sys.stderr)
         return 2
 
-    guard = ScopeGuard(urls=[args.url], repo=repo)
+    guard = ScopeGuard(urls=[url], repo=repo)
     if guard.rejected_targets:
         raw, reason = guard.rejected_targets[0]
         print(f"scan refused: --url {raw!r}: {reason}", file=sys.stderr)
         return 2
-    decision = guard.check_url(args.url)
+    decision = guard.check_url(url)
     if not decision.allowed:
         print(f"scan refused: {decision.reason}", file=sys.stderr)
         return 2
@@ -131,8 +188,8 @@ def scan(args: argparse.Namespace) -> int:
         print(f"scan refused: {guard.repo_reason or 'no --repo allowlist'}", file=sys.stderr)
         return 2
 
-    audit_dir = Path(args.audit_dir) if args.audit_dir else Path.cwd() / ".audit"
-    audit_real = Path(os.path.realpath(audit_dir))
+    audit_path = Path(audit_dir) if audit_dir else Path.cwd() / ".audit"
+    audit_real = Path(os.path.realpath(audit_path))
     repo_path = Path(repo)
     if audit_real == repo_path or repo_path in audit_real.parents:
         print(
@@ -148,16 +205,21 @@ def scan(args: argparse.Namespace) -> int:
     )
 
     try:
-        provider = (args.provider or "ollama").strip().lower()
+        provider_name = (provider or "ollama").strip().lower()
         env_provider = (os.environ.get("NATIVE_AUDIT_LLM_PROVIDER") or "").strip().lower()
-        if args.provider is None and env_provider in HOSTED_PROVIDERS:
+        if provider is None and env_provider in HOSTED_PROVIDERS:
             print(
                 "scan refused: NATIVE_AUDIT_LLM_PROVIDER does not select a provider; "
                 f"name --provider {env_provider} to consent to hosted egress",
                 file=sys.stderr,
             )
             return 2
-        endpoint = Endpoint.from_env(provider=provider)
+        endpoint = Endpoint.from_env(provider=provider_name)
+        if provider_config is not None:
+            if provider_config.base_url:
+                endpoint = replace(endpoint, base_url=provider_config.base_url)
+            if provider_config.model:
+                endpoint = replace(endpoint, model=provider_config.model)
     except LLMError as exc:
         print(f"scan refused: LLM config error: {exc}", file=sys.stderr)
         return 2
@@ -200,7 +262,7 @@ def scan(args: argparse.Namespace) -> int:
 
     routes = extract_routes(repo)
     if not routes:
-        print(f"scan refused: no routes found under {args.repo}", file=sys.stderr)
+        print(f"scan refused: no routes found under {repository}", file=sys.stderr)
         return 2
 
     files_read, files_skipped = source_file_stats(repo)
@@ -225,18 +287,48 @@ def scan(args: argparse.Namespace) -> int:
     for route in routes:
         print(f"  {route.label}  ({route.file}:{route.line})")
 
-    ledger = Ledger.open(audit_dir)
+    ledger = Ledger.open(audit_path)
+    stored = ledger.scope
+    resuming = stored is not None and stored.url is not None and stored.repo is not None
+    if resuming and (stored.url, stored.repo) != (decision.value, repo):
+        print(
+            f"scan refused: {audit_path} belongs to {stored.url}; use a new --audit-dir",
+            file=sys.stderr,
+        )
+        return 2
     ledger.set_scope(
         Scope(
-            targets=[decision.value or args.url, repo],
+            targets=[decision.value or url, repo],
             tools=[],
             provider=ProviderConfig(
                 provider=endpoint.provider,
                 base_url=endpoint.base_url,
                 model=endpoint.model,
             ),
+            url=decision.value or url,
+            repo=repo,
         )
     )
+    if resuming:
+        labels = {route.label for route in routes}
+        stale = [item for item in ledger.pending() if item not in labels]
+        if stale:
+            print(
+                f"resume: {len(stale)} pending route(s) no longer in the tree stay pending: "
+                f"{', '.join(stale)}"
+            )
+    else:
+        # A fresh ledger owns its own queue. Coverage moves here so the Hunter
+        # stays pure and every checked route has a durable verdict on disk.
+        labels = [route.label for route in routes]
+        checked = [item for item in ledger.coverage.checked if item in labels]
+        pending = [label for label in labels if label not in checked]
+        ledger.coverage = Coverage(
+            checked=checked,
+            pending=pending,
+            dropped=list(ledger.coverage.dropped),
+        )
+        ledger.save()
 
     input_price, output_price = guard_prices(endpoint)
     stopped: str | None = None
@@ -244,13 +336,13 @@ def scan(args: argparse.Namespace) -> int:
     pairs = []
     with LLMClient(
         endpoint,
-        max_turns=args.max_turns,
-        max_cost=args.max_cost,
+        max_turns=max_turns,
+        max_cost=max_cost,
         input_price=input_price,
         output_price=output_price,
     ) as client:
-        hunter = Orchestrator(client, repo, ledger, workers=args.workers)
-        result = hunter.run(routes)
+        hunter = Orchestrator(client, repo, ledger, workers=workers)
+        result = hunter.run(routes, resume=resuming)
         pairs = result.candidates
         stopped = result.stopped
         print(f"hunter: {len(pairs)} candidate(s) from {len(result.hunted)} route(s)")
@@ -260,19 +352,37 @@ def scan(args: argparse.Namespace) -> int:
             return 2
 
         verifier = Verifier(client, repo)
-        next_id = len(ledger.findings) + 1
-        for route, candidate in pairs:
-            verification = verifier.verify(route, candidate, f"F-{next_id:03d}")
-            if verification.finding is not None:
-                ledger.add_finding(verification.finding)
-                kept += 1
-                next_id += 1
+        next_id = ledger.next_id()
+        for outcome in result.hunted:
+            route = outcome.route
+            if outcome.stop or not outcome.checked:
+                continue  # a crash or a stop leaves the route pending
+            if outcome.reason:
+                # The Hunter itself reached a verdict for the whole route.
+                ledger.record_drop(f"{route.label}: {outcome.reason}")
+                ledger.mark_checked(route.label)
                 continue
-            reason = verification.reason or "no verdict"
-            if _fatal(reason):
-                stopped = reason
+            for candidate in outcome.candidates:
+                verification = verifier.verify(route, candidate, f"F-{next_id:03d}")
+                if verification.finding is not None:
+                    kept_id = ledger.add_finding(verification.finding)
+                    if kept_id != verification.finding.id:
+                        print(f"kept existing {kept_id}")
+                        continue
+                    kept += 1
+                    next_id += 1
+                    continue
+                reason = verification.reason or "no verdict"
+                if _fatal(reason):
+                    stopped = reason
+                    break
+                ledger.record_drop(f"{route.label} [{candidate.bug_class}]: {reason}")
+            if stopped is not None:
                 break
-            ledger.record_drop(f"{route.label} [{candidate.bug_class}]: {reason}")
+            # Marked only now: every candidate on this route has a finding or a
+            # drop on disk. A crash before this re-hunts the route, and the
+            # ledger's dedupe keeps a repeated finding.
+            ledger.mark_checked(route.label)
 
         if stopped is not None:
             print(f"scan stopped: {stopped}")
@@ -282,9 +392,9 @@ def scan(args: argparse.Namespace) -> int:
         turns = client.turns
         spent = client.spent_usd
         report = write_report(
-            audit_dir / "REPORT.md",
-            target=decision.value or args.url,
-            repo=args.repo,
+            audit_path / "REPORT.md",
+            target=decision.value or url,
+            repo=repository,
             routes=[route.label for route in routes],
             coverage=ledger.coverage,
             findings=list(ledger.findings),
@@ -336,6 +446,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--audit-dir", default=None, help="Ledger and report directory (default REPO/.audit)."
     )
     scan_cmd.set_defaults(handler=scan)
+
+    resume_cmd = sub.add_parser(
+        "resume", help="Continue the audit recorded in --audit-dir."
+    )
+    resume_cmd.add_argument(
+        "--audit-dir", default=None, help="Ledger and report directory (default ./.audit)."
+    )
+    resume_cmd.add_argument("--max-turns", type=int, default=12, help="Hard LLM turn cap (default 12).")
+    resume_cmd.add_argument("--max-cost", type=float, default=None, help="Hard USD cap, estimated.")
+    resume_cmd.set_defaults(handler=resume)
     return parser
 
 

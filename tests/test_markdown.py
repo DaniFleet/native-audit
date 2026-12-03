@@ -11,6 +11,7 @@ def _finding(identifier: str, severity: Severity, endpoint: str, evidence: str) 
         id=identifier,
         severity=severity,
         endpoint=endpoint,
+        bug_class="auth bypass",
         evidence=evidence,
         root_cause="no session check before the handler body",
         fix="require_admin() before the handler body",
