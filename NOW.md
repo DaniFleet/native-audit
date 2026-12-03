@@ -8,10 +8,10 @@ Status: 🟡 Incubator — Sprint 3 ACCEPTED and committed `fb43a1a`: Hunter/Ske
 live on a seeded stdlib target: 5 routes, 3/3 known bugs, 0 false positives, 8
 turns. Reviewer FAIL open on stop-reason wording; Daniel accepted the slice.
 M-04 (resume, unique finding ids, `native-audit resume`) passed review
-(round 3, PASS WITH FINDINGS): 205 tests.
+(round 3, PASS WITH FINDINGS) and is committed `356e3ef`: 205 tests.
 
-Next action: Sprint 4 question (CDP browser bridge, HAR/JWT session, SARIF). M-04
-commits on Daniel's go.
+Next action: the Sprint 4 question (CDP browser bridge, HAR/JWT session, SARIF).
+Nothing is pending a commit.
 
 ## What works
 
