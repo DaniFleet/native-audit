@@ -9,10 +9,10 @@ live on a seeded stdlib target: 5 routes, 3/3 known bugs, 0 false positives, 8
 turns. Reviewer FAIL open on stop-reason wording; Daniel accepted the slice.
 M-04 (resume, unique finding ids, `native-audit resume`) passed review
 (round 3, PASS WITH FINDINGS) and is committed `356e3ef`. M-05 (read-only live probe) is in
-progress, uncommitted: module, CLI wiring and live evidence on the
+progress and committed `c0f3b41`: module, CLI wiring and live evidence on the
 finding, 235 tests.
 
-Next action: M-05 review, then the Sprint 4 remainder (HAR/JWT sessions, CDP bridge, SARIF).
+Next action: the Sprint 4 remainder (HAR/JWT sessions, CDP bridge, SARIF).
 Nothing is pending a commit.
 
 ## What works
