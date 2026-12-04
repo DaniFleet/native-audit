@@ -11,10 +11,11 @@ M-04 (resume, unique finding ids, `native-audit resume`) passed review
 (round 3, PASS WITH FINDINGS) and is committed `356e3ef`. M-05 (read-only live probe) is in
 committed `c0f3b41`: module, CLI wiring and live evidence on the
 finding, plus M-06 (session import, memory-only and redacted) is committed `8a0b01d`
-after three review rounds, and M-07 (SARIF) passed review round 5 (PASS WITH FINDINGS) and is uncommitted: 312 tests.
+after three review rounds, and M-07 (SARIF) passed review round 5 (PASS WITH FINDINGS) and is committed
+`b728dc9`: 312 tests.
 
-Next action: commit M-07 on Daniel's go; then the Sprint 4 remainder (CDP bridge).
-M-07 is the only uncommitted work.
+Next action: the Sprint 4 remainder (CDP bridge).
+Nothing is pending a commit.
 
 ## What works
 
