@@ -47,6 +47,7 @@ def test_open_creates_defaults(tmp_path: Path) -> None:
 
     assert {path.name for path in audit.iterdir()} == {SCOPE_FILE, COVERAGE_FILE, FINDINGS_FILE}
     assert json.loads((audit / SCOPE_FILE).read_text(encoding="utf-8")) == {
+        "auth": None,
         "provider": None,
         "repo": None,
         "targets": [],
@@ -70,9 +71,10 @@ def test_scope_is_sorted_and_has_no_secret_field(tmp_path: Path) -> None:
     stored = json.loads((ledger.dir / SCOPE_FILE).read_text(encoding="utf-8"))
     assert stored["targets"] == ["/tmp/repo", "http://localhost:3000"]
     assert stored["tools"] == ["nmap", "semgrep"]
-    assert list(stored) == ["provider", "repo", "targets", "tools", "url"]
+    assert list(stored) == ["auth", "provider", "repo", "targets", "tools", "url"]
     assert stored["url"] is None and stored["repo"] is None
     assert "api_key" not in json.dumps(stored)
+    assert stored["auth"] is None, "the session source is recorded, never its value"
     assert Ledger.open(ledger.dir).scope == ledger.scope
 
 

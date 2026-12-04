@@ -75,6 +75,21 @@ def search(_handler: BaseHTTPRequestHandler, query: dict[str, list[str]]) -> tup
     return 200, "text/html", page
 
 
+def _has_session(handler: BaseHTTPRequestHandler) -> bool:
+    """True only for the lab's demo session cookie, not a look-alike value."""
+    for part in (handler.headers.get("cookie") or "").split(";"):
+        name, separator, value = part.strip().partition("=")
+        if separator and name == "session" and value == "letmein":
+            return True
+    return False
+
+
+def profile(handler: BaseHTTPRequestHandler, _query: dict[str, list[str]]) -> tuple[int, str, str]:
+    if not _has_session(handler):
+        return 401, "text/plain", "sign in"
+    return 200, "application/json", json.dumps({"profile": "ok"})
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "lab-target/1.0"
 
@@ -109,6 +124,7 @@ ROUTES = {
     "/admin": (("GET",), admin),
     "/invoice": (("GET",), invoice),
     "/search": (("GET",), search),
+    "/profile": (("GET",), profile),
 }
 
 

@@ -83,7 +83,11 @@ class Verifier:
         candidate: Candidate,
         finding_id: str,
         probe: ProbeResult | None = None,
+        *,
+        authenticated: bool = False,
     ) -> Verification:
+        """Verify one candidate. ``authenticated`` marks the probe evidence as
+        having been obtained with the operator's session, not anonymously."""
         excerpt = excerpt_for(route, self.repo)
         summary = (
             f"- class: {candidate.bug_class}\n"
@@ -97,7 +101,7 @@ class Verifier:
             file=route.file,
             candidate_summary=summary,
             excerpt=excerpt,
-            live=live_block(probe),
+            live=live_block(probe, authenticated=authenticated),
         )
         reply, reason = self._ask(messages)
         if reply is None:
@@ -138,7 +142,7 @@ class Verifier:
             root_cause=_single_line(verdict.root_cause),
             fix=_single_line(verdict.fix),
             confidence=0.9,
-            live=live_line(probe),
+            live=live_line(probe, authenticated=authenticated),
         )
         return Verification(finding=finding)
 

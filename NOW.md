@@ -10,9 +10,10 @@ turns. Reviewer FAIL open on stop-reason wording; Daniel accepted the slice.
 M-04 (resume, unique finding ids, `native-audit resume`) passed review
 (round 3, PASS WITH FINDINGS) and is committed `356e3ef`. M-05 (read-only live probe) is in
 progress and committed `c0f3b41`: module, CLI wiring and live evidence on the
-finding, 235 tests.
+finding, plus M-06 (session import, memory-only and redacted) in progress,
+uncommitted: 277 tests.
 
-Next action: the Sprint 4 remainder (HAR/JWT sessions, CDP bridge, SARIF).
+Next action: M-06 review round 2, then commit; then the Sprint 4 remainder (CDP bridge, SARIF).
 Nothing is pending a commit.
 
 ## What works
@@ -21,7 +22,7 @@ Nothing is pending a commit.
 - `.venv/bin/native-audit --version` → `native-audit 0.0.1`.
 - `.venv/bin/native-audit doctor` → tool/browser table, LLM endpoint, localhost-only Ollama probe.
   Exits 0 when Ollama is down and says so; installs nothing.
-- `.venv/bin/pytest -q` → `235 passed` (no external network: `httpx.MockTransport`,
+- `.venv/bin/pytest -q` → `277 passed` (no external network: `httpx.MockTransport`,
   registry tested against a fake PATH directory; the sandbox tests start a loopback listener
   and prove a confined local run cannot reach it).
 - Scope lock (`scope_guard.py`): exact `--url` scheme+host+port and `--repo` real-path allowlist;
@@ -84,6 +85,17 @@ Nothing is pending a commit.
   Live run on `lab-target`: 3/3 kept, 0 dropped, 8 turns
   (~$0.0020), `Live: 200` on `/admin`, `Live: 400` on `/invoice` — the report states what answered,
   not what the claim wished.
+- Session import (`M-06`, uncommitted): `--har PATH` or `--bearer-env VAR` gives the probe the headers
+  for every in-scope request — memory only, never written, printed or sent to a model. A HAR entry
+  counts only on the base scheme+host+port; only `cookie` and `authorization` are taken; the last
+  matching entry wins. `scope.json` records the source (`har`, `env:VAR`), never a value. A run whose
+  ledger used auth refuses to start without it, so an anonymous 401 never overwrites a good 200.
+  `set-cookie` keeps names and flags and replaces values (`sid=***; HttpOnly; Secure`), and an
+  authorization header is scrubbed with and without its scheme word, because a target echoing the
+  bare token is the leak that got through by hand.
+- Honest 200: the Skeptic prompt always says `Authenticated: yes|no`, and a 200 taken with the
+  operator's session does not claim the route is public; the finding's `live` line says
+  `; authenticated`. Live proof: `/profile` answers `401` anonymous, `200` with a HAR cookie.
 - Target read-only: the scan reads `*.py` under `--repo` only; reads are refused on non-regular
   files (FIFO, socket, device), multi-link files, symlinks at open and any open fd outside
   `--repo`; each refusal is counted as skipped and a FIFO open never blocks. A filesystem race outside those checks cannot be excluded. The audit dir is

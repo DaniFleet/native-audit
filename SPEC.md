@@ -133,8 +133,11 @@ argparse, so `typer`, `rich`, `click` and `pygments` are absent.
 
 * CDP bridge over `websockets` to a local browser started with `--remote-debugging-port=9222`. Reads
   rendered React/Vue DOM, extracts client-side routes, checks CSP/CORS/cookie flags. No Playwright.
-* Session manager: accepts `--auth-header "Authorization: Bearer ..."`, `--cookies cookies.json`, or
-  imports a `.har` traffic file, so authenticated endpoints are not skipped.
+* Session manager: `--har PATH` or `--bearer-env VAR`, so authenticated endpoints are not skipped.
+  The session is memory only: `scope.json` records the source (`har`, `env:VAR`), never a value. A
+  HAR contributes only `cookie` and `authorization` from entries on the target's scheme+host+port.
+  Secrets are scrubbed from response headers, bodies and errors before anything is written, and a
+  200 taken with the operator's own session is reported as `authenticated`, never as a public route.
 
 ### E. `orchestrator.py` and `verifier.py` — hunter and skeptic
 

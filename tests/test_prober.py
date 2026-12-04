@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 
-from native_audit.prober import probe
+from native_audit.prober import load_results, probe, redact, write_results
 
 
 @dataclass(frozen=True)
@@ -73,7 +74,7 @@ def test_200_keeps_expected_headers_and_body() -> None:
                 "Content-Type": "application/json",
                 "Content-Security-Policy": "default-src 'none'",
                 "Access-Control-Allow-Origin": "*",
-                "Set-Cookie": "session=abc",
+                "Set-Cookie": "session=abc; HttpOnly",
                 "X-Secret": "must not be kept",
             },
             text='{"ok":true}',
@@ -93,7 +94,7 @@ def test_200_keeps_expected_headers_and_body() -> None:
         "content-type": "application/json",
         "content-security-policy": "default-src 'none'",
         "access-control-allow-origin": "*",
-        "set-cookie": "session=abc",
+        "set-cookie": "session=***; HttpOnly",
     }
 
 
@@ -294,3 +295,113 @@ def test_client_is_built_without_env_or_redirects(monkeypatch: pytest.MonkeyPatc
     assert captured[0]["follow_redirects"] is False
     assert captured[0]["timeout"] == 5.0
     assert len(calls) == 1
+
+
+def test_headers_ride_every_request() -> None:
+    calls, transport = recorder()
+    headers = {"authorization": "Bearer test-token", "cookie": "sid=abc"}
+
+    results = probe(
+        [Route("/a"), Route("/b")],
+        "http://app.test",
+        min_interval=0.0,
+        transport=transport,
+        headers=headers,
+    )
+
+    assert [result.status for result in results] == [200, 200]
+    assert len(calls) == 2
+    assert all(request.headers["authorization"] == "Bearer test-token" for request in calls)
+    assert all(request.headers["cookie"] == "sid=abc" for request in calls)
+    assert [request.url.host for request in calls] == ["app.test", "app.test"]
+
+
+def test_headers_cannot_follow_an_off_scope_redirect() -> None:
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(302, headers={"Location": "http://evil.test/x"})
+
+    [result] = probe(
+        [Route("/go")],
+        "http://app.test",
+        min_interval=0.0,
+        transport=httpx.MockTransport(handler),
+        headers={"authorization": "Bearer test-token"},
+    )
+
+    assert result.status == 302
+    assert result.note == "redirect not followed: evil.test"
+    assert [request.url.host for request in calls] == ["app.test"]
+
+
+def test_body_and_error_are_redacted_before_the_result_is_built() -> None:
+    token = "s3cret-token-value"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/boom":
+            raise httpx.ConnectError(f"failed with {token}", request=request)
+        return httpx.Response(200, text=f"echo {token} done")
+
+    results = probe(
+        [Route("/echo"), Route("/boom")],
+        "http://app.test",
+        min_interval=0.0,
+        transport=httpx.MockTransport(handler),
+        secrets=(token,),
+    )
+
+    assert results[0].body == "echo *** done"
+    assert results[1].error is not None
+    assert token not in results[1].error
+    assert "***" in results[1].error
+    assert redact(f"x {token} y", (token,)) == "x *** y"
+
+
+def test_token_in_a_response_never_reaches_probe_json(tmp_path: Path) -> None:
+    token = "s3cret-token-value"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=f'{{"token":"{token}"}}')
+
+    results = probe(
+        [Route("/echo")],
+        "http://app.test",
+        min_interval=0.0,
+        transport=httpx.MockTransport(handler),
+        headers={"authorization": f"Bearer {token}"},
+        secrets=(token,),
+    )
+    path = tmp_path / "probe.json"
+    write_results(path, results, secrets=(token,))
+
+    raw = path.read_text(encoding="utf-8")
+    assert token not in raw
+    assert "***" in raw
+    assert token not in load_results(path)["GET /echo"].body
+
+
+def test_set_cookie_redaction_survives_write_and_load(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"Set-Cookie": "session=abc123; HttpOnly; Secure"},
+            text="ok",
+        )
+
+    [result] = probe(
+        [Route("/me")],
+        "http://app.test",
+        min_interval=0.0,
+        transport=httpx.MockTransport(handler),
+    )
+    assert result.headers["set-cookie"] == "session=***; HttpOnly; Secure"
+
+    path = tmp_path / "probe.json"
+    write_results(path, [result], secrets=("abc123",))
+
+    assert "abc123" not in path.read_text(encoding="utf-8")
+    assert load_results(path)["GET /me"].headers["set-cookie"] == (
+        "session=***; HttpOnly; Secure"
+    )

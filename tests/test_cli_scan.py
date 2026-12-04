@@ -124,7 +124,17 @@ def test_no_provider_uses_unreachable_local_default_and_refuses(
     monkeypatch.setattr("native_audit.llm.probe", lambda *a, **k: (False, "Ollama is not running"))
     monkeypatch.setattr("native_audit.llm.LLMClient", _bomb_client)
 
-    code = cli.main(["scan", "--repo", str(tmp_path), "--url", "http://127.0.0.1:8000"])
+    code = cli.main(
+        [
+            "scan",
+            "--repo",
+            str(tmp_path),
+            "--url",
+            "http://127.0.0.1:8000",
+            "--audit-dir",
+            str(tmp_path.with_name(tmp_path.name + "-audit")),
+        ]
+    )
 
     assert code == 2
     assert "local model is not reachable" in capsys.readouterr().err
@@ -143,7 +153,17 @@ def test_env_provider_alone_does_not_select_hosted(
     )
     monkeypatch.setattr("native_audit.llm.LLMClient", _bomb_client)
 
-    code = cli.main(["scan", "--repo", str(tmp_path), "--url", "http://127.0.0.1:8000"])
+    code = cli.main(
+        [
+            "scan",
+            "--repo",
+            str(tmp_path),
+            "--url",
+            "http://127.0.0.1:8000",
+            "--audit-dir",
+            str(tmp_path.with_name(tmp_path.name + "-audit")),
+        ]
+    )
 
     assert code == 2
     error = capsys.readouterr().err
@@ -249,7 +269,17 @@ def test_missing_groq_key_refuses_clearly(
     monkeypatch.setattr("native_audit.llm.model_available", bomb)
 
     code = cli.main(
-        ["scan", "--repo", str(tmp_path), "--url", "http://127.0.0.1:8000", "--provider", "groq"]
+        [
+            "scan",
+            "--repo",
+            str(tmp_path),
+            "--url",
+            "http://127.0.0.1:8000",
+            "--provider",
+            "groq",
+            "--audit-dir",
+            str(tmp_path.with_name(tmp_path.name + "-audit")),
+        ]
     )
 
     assert code == 2
@@ -265,7 +295,17 @@ def test_missing_model_refuses_clearly(
     )
 
     code = cli.main(
-        ["scan", "--repo", str(tmp_path), "--url", "http://127.0.0.1:8000", "--provider", "openai"]
+        [
+            "scan",
+            "--repo",
+            str(tmp_path),
+            "--url",
+            "http://127.0.0.1:8000",
+            "--provider",
+            "openai",
+            "--audit-dir",
+            str(tmp_path.with_name(tmp_path.name + "-audit")),
+        ]
     )
 
     assert code == 2

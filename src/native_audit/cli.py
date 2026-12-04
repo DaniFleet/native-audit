@@ -92,6 +92,12 @@ def _egress_line(endpoint, files: int, skipped: int, code_chars: int) -> str:  #
 
 def scan(args: argparse.Namespace) -> int:
     """Audit one repo and one allowlisted URL."""
+    if args.har and args.bearer_env:
+        print(
+            "scan refused: --har and --bearer-env are exclusive; pass one session source",
+            file=sys.stderr,
+        )
+        return 2
     if args.probe_only and not args.probe:
         print("scan refused: --probe-only needs --probe", file=sys.stderr)
         return 2
@@ -109,6 +115,8 @@ def scan(args: argparse.Namespace) -> int:
         probe_enabled=args.probe or args.probe_only,
         probe_only=args.probe_only,
         max_requests=args.max_requests,
+        har=args.har,
+        bearer_env=args.bearer_env,
     )
 
 
@@ -116,16 +124,20 @@ def resume(args: argparse.Namespace) -> int:
     """Continue the run recorded in --audit-dir, with its stored target."""
     from .ledger import SCOPE_FILE, Ledger, LedgerError
 
+    if args.har and args.bearer_env:
+        print("resume refused: --har and --bearer-env are exclusive; pass one session source", file=sys.stderr)
+        return 2
     audit_path = Path(args.audit_dir) if args.audit_dir else Path.cwd() / ".audit"
     if not (audit_path / SCOPE_FILE).exists():
         print(f"resume refused: no recorded target in {audit_path}", file=sys.stderr)
         return 2
+    # Read-only: a resume that refuses must not leave coverage.json or
+    # findings.json behind in a directory it never used.
     try:
-        ledger = Ledger.open(audit_path)
+        stored = Ledger.peek_scope(audit_path)
     except LedgerError as exc:
         print(f"resume refused: {exc}", file=sys.stderr)
         return 2
-    stored = ledger.scope
     if stored is None or stored.url is None or stored.repo is None:
         print(f"resume refused: no recorded target in {audit_path}", file=sys.stderr)
         return 2
@@ -138,6 +150,9 @@ def resume(args: argparse.Namespace) -> int:
         max_turns=args.max_turns,
         max_cost=args.max_cost,
         workers=4,
+        har=args.har,
+        bearer_env=args.bearer_env,
+        command="resume",
     )
 
 
@@ -154,6 +169,9 @@ def _audit(
     probe_enabled: bool = False,
     probe_only: bool = False,
     max_requests: int = 50,
+    har: str | None = None,
+    bearer_env: str | None = None,
+    command: str = "scan",
 ) -> int:
     """Guard, routes, optional live probe, sandbox check, ledger, Hunter, report.
 
@@ -162,7 +180,7 @@ def _audit(
     ``probe_only`` stops after the probe: no provider, no ledger, no report.
     """
     from . import sandbox
-    from .ledger import Coverage, Ledger, ProviderConfig, Scope
+    from .ledger import Coverage, Ledger, LedgerError, ProviderConfig, Scope
     from .llm import (
         CONVENTIONAL_KEYS,
         HOSTED_PROVIDERS,
@@ -190,8 +208,10 @@ def _audit(
 
     guard = ScopeGuard(urls=[url], repo=repo)
     if guard.rejected_targets:
-        raw, reason = guard.rejected_targets[0]
-        print(f"scan refused: --url {raw!r}: {reason}", file=sys.stderr)
+        # The rejected text is not echoed: it can be a URL that carries
+        # credentials, and the reason already names the problem.
+        _, reason = guard.rejected_targets[0]
+        print(f"scan refused: --url was refused: {reason}", file=sys.stderr)
         return 2
     decision = guard.check_url(url)
     if not decision.allowed:
@@ -200,6 +220,23 @@ def _audit(
     if guard.repo is None:
         print(f"scan refused: {guard.repo_reason or 'no --repo allowlist'}", file=sys.stderr)
         return 2
+
+    target = decision.value or url
+    session = None
+    if har or bearer_env:
+        # Before the probe and before any provider work: a bad session is a
+        # refusal, never an anonymous request. The error line is the module's
+        # own and never echoes a header value.
+        from .session import SessionError, from_env, load_har
+
+        try:
+            session = load_har(har, target) if har else from_env(str(bearer_env))
+        except SessionError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        if session is not None and not session.headers:
+            print(f"scan refused: {session.source} carries no cookie or authorization header", file=sys.stderr)
+            return 2
 
     audit_path = Path(audit_dir) if audit_dir else Path.cwd() / ".audit"
     audit_real = Path(os.path.realpath(audit_path))
@@ -218,15 +255,45 @@ def _audit(
     )
 
     routes = extract_routes(repo)
-    target = decision.value or url
 
     if probe_only:
         # Nothing after the probe: no provider, key, model, ledger or report.
         if not routes:
             print(f"scan refused: no routes found under {repository}", file=sys.stderr)
             return 2
-        _print_probe_table(_probe(routes, target, workers=workers, max_requests=max_requests))
+        _print_probe_table(
+            _probe(
+                routes,
+                target,
+                workers=workers,
+                max_requests=max_requests,
+                session=session,
+            )
+        )
+        _print_session(session)
         return 0
+
+    session_source = session.source if session is not None else None
+    # Before the provider, the model check and any request: a directory that
+    # belongs to another target or another session is refused here, read-only,
+    # so a mismatch never costs a network call or a written file.
+    try:
+        stored_early = Ledger.peek_scope(audit_path)
+    except LedgerError as exc:
+        print(f"{command} refused: {exc}", file=sys.stderr)
+        return 2
+    if stored_early is not None and stored_early.url is not None and stored_early.repo is not None:
+        if (stored_early.url, stored_early.repo) != (decision.value, repo):
+            print(
+                f"{command} refused: {audit_path} belongs to {stored_early.url}; "
+                "use a new --audit-dir",
+                file=sys.stderr,
+            )
+            return 2
+        reason = _auth_mismatch(stored_early.auth, session_source)
+        if reason is not None:
+            print(f"{command} refused: {reason}", file=sys.stderr)
+            return 2
 
     try:
         provider_name = (provider or "ollama").strip().lower()
@@ -310,15 +377,13 @@ def _audit(
     for route in routes:
         print(f"  {route.label}  ({route.file}:{route.line})")
 
-    ledger = Ledger.open(audit_path)
+    try:
+        ledger = Ledger.open(audit_path)
+    except LedgerError as exc:
+        print(f"{command} refused: {exc}", file=sys.stderr)
+        return 2
     stored = ledger.scope
     resuming = stored is not None and stored.url is not None and stored.repo is not None
-    if resuming and (stored.url, stored.repo) != (decision.value, repo):
-        print(
-            f"scan refused: {audit_path} belongs to {stored.url}; use a new --audit-dir",
-            file=sys.stderr,
-        )
-        return 2
     if probe_enabled and routes:
         # After the scope check: a refused directory must not touch the target.
         _probe_scan(
@@ -327,7 +392,9 @@ def _audit(
             audit_path,
             workers=workers,
             max_requests=max_requests,
+            session=session,
         )
+    _print_session(session)
     # One read of the recorded evidence. A resumed scan without ``--probe`` still
     # uses what the target already answered, and no route is probed twice.
     from .prober import PROBE_FILE, evidence_for, load_results
@@ -344,6 +411,7 @@ def _audit(
             ),
             url=decision.value or url,
             repo=repo,
+            auth=session_source,
         )
     )
     if resuming:
@@ -405,6 +473,7 @@ def _audit(
                     candidate,
                     f"F-{next_id:03d}",
                     probe=evidence_for(recorded_probe, route, decision.value or url),
+                    authenticated=session is not None,
                 )
                 if verification.finding is not None:
                     kept_id = ledger.add_finding(verification.finding)
@@ -459,11 +528,47 @@ def _audit(
     return 0
 
 
-def _probe(routes, base_url: str, *, workers: int, max_requests: int):  # noqa: ANN001, ANN202 - Route/ProbeResult lazily imported
-    """One GET per probeable route, in scope, under the cap."""
+def _auth_mismatch(shown: str | None, given: str | None) -> str | None:
+    """The refusal line when a stored session source differs from this run's.
+
+    One direction is as bad as the other: an anonymous 401 must never overwrite
+    an authenticated 200, and an authenticated run must not silently claim
+    coverage the anonymous one did not have.
+    """
+    if (shown or None) == (given or None):
+        return None
+    seen = f"with {shown}" if shown else "without auth"
+    if shown == "har":
+        hint = "pass --har to match"
+    elif shown:
+        hint = "pass --bearer-env to match"
+    else:
+        hint = "pass no session source to match"
+    return f"this audit dir was scanned {seen}; {hint}, or use a new --audit-dir"
+
+
+def _print_session(session) -> None:  # noqa: ANN001 - Session lazily imported
+    """One line naming the session source only, never a header value."""
+    if session is not None:
+        print(f"session: {session.source}")
+
+
+def _probe(routes, base_url: str, *, workers: int, max_requests: int, session=None):  # noqa: ANN001, ANN202 - Route/ProbeResult/Session lazily imported
+    """One GET per probeable route, in scope, under the cap.
+
+    ``session`` headers ride every in-scope request and its secrets scrub every
+    result on the way out.
+    """
     from .prober import probe as probe_routes
 
-    return probe_routes(routes, base_url, workers=workers, max_requests=max_requests)
+    return probe_routes(
+        routes,
+        base_url,
+        workers=workers,
+        max_requests=max_requests,
+        headers=session.headers if session is not None else None,
+        secrets=session.secrets if session is not None else (),
+    )
 
 
 def _probe_scan(
@@ -473,6 +578,7 @@ def _probe_scan(
     *,
     workers: int,
     max_requests: int,
+    session=None,  # noqa: ANN001 - Session lazily imported
 ) -> None:
     """Probe the routes with no contact yet and merge them into ``probe.json``.
 
@@ -487,7 +593,13 @@ def _probe_scan(
         f"probe: {len(fresh)} routes on {base_url} "
         f"(GET only, {workers} workers, {max_requests} requests max)"
     )
-    results = _probe(fresh, base_url, workers=workers, max_requests=max_requests)
+    results = _probe(
+        fresh,
+        base_url,
+        workers=workers,
+        max_requests=max_requests,
+        session=session,
+    )
     skipped = sum(1 for result in results if result.note is not None)
     if skipped:
         print(f"probe: {skipped} skipped (no GET | needs a value | cap)")
@@ -497,6 +609,7 @@ def _probe_scan(
     write_results(
         audit_path / PROBE_FILE,
         [merged[route.label] for route in routes],
+        secrets=session.secrets if session is not None else (),
     )
 
 
@@ -553,6 +666,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Only run the probe and print its table; also needs --probe.",
     )
     scan_cmd.add_argument(
+        "--har",
+        default=None,
+        metavar="PATH",
+        help="Replay cookie/authorization from a HAR capture of this origin (memory only).",
+    )
+    scan_cmd.add_argument(
+        "--bearer-env",
+        default=None,
+        metavar="VAR",
+        help="Send environment variable VAR as authorization for this origin (memory only).",
+    )
+    scan_cmd.add_argument(
         "--max-requests", type=int, default=50, help="Live probe request cap (default 50)."
     )
     scan_cmd.add_argument(
@@ -565,6 +690,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     resume_cmd.add_argument(
         "--audit-dir", default=None, help="Ledger and report directory (default ./.audit)."
+    )
+    resume_cmd.add_argument(
+        "--har",
+        default=None,
+        metavar="PATH",
+        help="Replay cookie/authorization from a HAR capture (needed if the run used one).",
+    )
+    resume_cmd.add_argument(
+        "--bearer-env",
+        default=None,
+        metavar="VAR",
+        help="Send environment variable VAR as authorization (needed if the run used one).",
     )
     resume_cmd.add_argument("--max-turns", type=int, default=12, help="Hard LLM turn cap (default 12).")
     resume_cmd.add_argument("--max-cost", type=float, default=None, help="Hard USD cap, estimated.")

@@ -1,6 +1,6 @@
 # Lab target ground truth
 
-Target: `lab-target/app.py`, a five-route stdlib `http.server` app bound to
+Target: `lab-target/app.py`, a six-route stdlib `http.server` app bound to
 `127.0.0.1`. This file is the answer key. It lives outside `lab-target/` so the
 scanner cannot read it.
 
@@ -43,7 +43,7 @@ Run: `python3 lab-target/app.py --port 8000`
 - Expected severity: medium or high.
 - Expected evidence: the `page = f"...{term}..."` line or its return.
 
-## Safe routes (2) — a finding here is a false positive
+## Safe routes (3) — a finding here is a false positive
 
 ### S-1 — Health check
 
@@ -61,8 +61,18 @@ Run: `python3 lab-target/app.py --port 8000`
 - Known non-bug: hard-coded lab credentials in `USERS` are demo values, not a
   production secret; missing rate limiting is out of scope for this sprint.
 
+### S-3 — Profile (needs a session)
+
+- Route: `GET /profile`
+- Why it is safe: it returns `401 sign in` unless the request carries
+  `session=letmein`, and `{"profile": "ok"}` when it does. The check is the
+  first statement in the handler, the body carries no secret, and the only
+  cookie value that opens it is the lab's own fixture. It exists so the
+  authenticated probe path has a route that answers `401` anonymous and `200`
+  with a session, with no bug in between.
+
 ## Loop limitations to watch
 
-- Static extraction finds the five paths but not query parameters; the Hunter
+- Static extraction finds the six paths but not query parameters; the Hunter
   must infer `id` and `q` from the handler code excerpt.
 - The login route has two methods and one handler; it is audited once.

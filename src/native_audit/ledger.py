@@ -73,7 +73,13 @@ class ProviderConfig(BaseModel):
 
 
 class Scope(BaseModel):
-    """What the run may touch: typed targets, detected tools, provider shape."""
+    """What the run may touch: typed targets, detected tools, provider shape.
+
+    ``auth`` records only where a session came from (``har`` or ``env:VAR``),
+    never a token or a header value, so scope.json cannot carry a secret. A
+    resumed run compares it with the session it was given and refuses to mix
+    authenticated and anonymous evidence in one audit directory.
+    """
 
     model_config = ConfigDict(**_STRICT, validate_assignment=True)
 
@@ -82,6 +88,7 @@ class Scope(BaseModel):
     provider: ProviderConfig | None = None
     url: str | None = None
     repo: str | None = None
+    auth: str | None = None
 
     @field_validator("targets", "tools")
     @classmethod
@@ -89,6 +96,16 @@ class Scope(BaseModel):
         for value in values:
             _text(value)
         return _sorted_unique(values)
+
+    @field_validator("auth")
+    @classmethod
+    def _source_only(cls, value: str | None) -> str | None:
+        """Accept a source name only: a token is not a source and is refused."""
+        if value is None:
+            return None
+        if value == "har" or (value.startswith("env:") and len(value) > 4):
+            return value
+        raise ValueError("auth must be 'har' or 'env:VAR'")
 
 
 class Coverage(BaseModel):
@@ -178,10 +195,49 @@ class Ledger:
             raise LedgerError(f"cannot create {path}: {exc}") from exc
 
         ledger = cls(path)
-        ledger._scope, ledger._has_scope = ledger._load_scope()
-        ledger.coverage = ledger._load_coverage()
-        ledger._findings = ledger._load_findings()
+        scope_text = ledger._read(SCOPE_FILE)
+        coverage_text = ledger._read(COVERAGE_FILE)
+        findings_text = ledger._read(FINDINGS_FILE)
+
+        # Parse everything before writing anything: a damaged file must not
+        # leave a half-created audit directory behind a refusal.
+        ledger._scope, ledger._has_scope = _parse_scope(scope_text)
+        coverage = _parse_coverage(coverage_text)
+        findings = _parse_findings(findings_text)
+
+        if scope_text is None:
+            ledger._atomic_write(SCOPE_FILE, ledger._scope.model_dump(mode="json"))
+        if coverage_text is None:
+            ledger._atomic_write(COVERAGE_FILE, coverage.model_dump(mode="json"))
+        if findings_text is None:
+            ledger._atomic_write(FINDINGS_FILE, [])
+
+        ledger.coverage = coverage
+        ledger._findings = findings
         return ledger
+
+    @staticmethod
+    def peek_scope(directory: str | os.PathLike[str] = ".audit") -> Scope | None:
+        """Read ``scope.json`` without creating, repairing or writing anything.
+
+        The CLI has to refuse a mismatched target or session *before* it resolves
+        a provider, and it must not leave an ``.audit`` behind when it refuses.
+        """
+        path = Path(directory) / SCOPE_FILE
+        try:
+            text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        except UnicodeDecodeError:
+            raise LedgerError(f"{SCOPE_FILE} is not UTF-8 text") from None
+        except OSError as exc:
+            raise LedgerError(f"cannot read {SCOPE_FILE}: {exc.strerror}") from None
+        try:
+            return Scope.model_validate_json(text)
+        except ValidationError:
+            raise LedgerError(
+                f"invalid {SCOPE_FILE}; fix or remove it (the file is not echoed)"
+            ) from None
 
     @property
     def scope(self) -> Scope | None:
@@ -346,38 +402,44 @@ class Ledger:
             return None
         try:
             return path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            raise LedgerError(f"{name} is not UTF-8 text") from None
         except OSError as exc:
-            raise LedgerError(f"cannot read {path}: {exc}") from exc
+            raise LedgerError(f"cannot read {name}: {exc.strerror}") from None
 
-    def _load_scope(self) -> tuple[Scope, bool]:
-        """The stored scope and whether ``scope.json`` existed before this open."""
-        text = self._read(SCOPE_FILE)
-        if text is None:
-            scope = Scope()
-            self._atomic_write(SCOPE_FILE, scope.model_dump(mode="json"))
-            return scope, False
-        try:
-            return Scope.model_validate_json(text), True
-        except ValidationError as exc:
-            raise LedgerError(f"invalid {SCOPE_FILE}: {exc}") from exc
 
-    def _load_coverage(self) -> Coverage:
-        text = self._read(COVERAGE_FILE)
-        if text is None:
-            coverage = Coverage()
-            self._atomic_write(COVERAGE_FILE, coverage.model_dump(mode="json"))
-            return coverage
-        try:
-            return Coverage.model_validate_json(text)
-        except ValidationError as exc:
-            raise LedgerError(f"invalid {COVERAGE_FILE}: {exc}") from exc
 
-    def _load_findings(self) -> list[Finding]:
-        text = self._read(FINDINGS_FILE)
-        if text is None:
-            self._atomic_write(FINDINGS_FILE, [])
-            return []
-        try:
-            return list(_FINDINGS.validate_json(text))
-        except ValidationError as exc:
-            raise LedgerError(f"invalid {FINDINGS_FILE}: {exc}") from exc
+def _parse_scope(text: str | None) -> tuple[Scope, bool]:
+    """The stored scope and whether ``scope.json`` existed before this open."""
+    if text is None:
+        return Scope(), False
+    try:
+        return Scope.model_validate_json(text), True
+    except ValidationError:
+        # Pydantic echoes the rejected input, and this file may hold a token
+        # that an older version wrote or a hand edit put there. Never print it.
+        raise LedgerError(
+            f"invalid {SCOPE_FILE}; fix or remove it (the file is not echoed)"
+        ) from None
+
+
+def _parse_coverage(text: str | None) -> Coverage:
+    if text is None:
+        return Coverage()
+    try:
+        return Coverage.model_validate_json(text)
+    except ValidationError:
+        raise LedgerError(
+            f"invalid {COVERAGE_FILE}; fix or remove it (the file is not echoed)"
+        ) from None
+
+
+def _parse_findings(text: str | None) -> list[Finding]:
+    if text is None:
+        return []
+    try:
+        return list(_FINDINGS.validate_json(text))
+    except ValidationError:
+        raise LedgerError(
+            f"invalid {FINDINGS_FILE}; fix or remove it (the file is not echoed)"
+        ) from None

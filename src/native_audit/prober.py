@@ -4,11 +4,15 @@ This module sends traffic, so every rule that keeps it boring is explicit:
 
 * one ``httpx.Client`` with ``trust_env=False`` (no proxy from the environment)
   and ``follow_redirects=False`` (a redirect is evidence, not an invitation);
-* GET only, no retries, no cookies, no auth headers;
+* GET only, no retries; session headers go to this origin only;
 * a route with a template marker or a query string is not called at all, because
   inventing a value is active testing;
 * the resolved URL must keep the base scheme, host and port, or nothing is sent;
 * a request cap, a worker cap and a minimum gap between request starts.
+
+Credentials never leave this module in the clear: ``set-cookie`` keeps names and
+attributes with every value replaced by ``***``, and the caller's secrets are
+scrubbed from bodies, errors and the serialised result file.
 
 A failure on one route is data: it becomes ``error`` on that result, never an
 exception out of ``probe``. Results stay in input route order.
@@ -111,12 +115,16 @@ def probe(
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
     transport: httpx.BaseTransport | None = None,
+    headers: Mapping[str, str] | None = None,
+    secrets: Sequence[str] = (),
 ) -> list[ProbeResult]:
     """GET ``routes`` under ``base_url`` and return one result per route, in order.
 
     Skips and refusals are decided before any request, in input order, so the
     request cap never depends on thread timing. The rest run on one shared
-    client, at most ``workers`` in flight.
+    client, at most ``workers`` in flight. ``headers`` (a session) ride every
+    request, but the origin rule and the no-redirect rule still hold, so they
+    cannot reach another host. ``secrets`` are scrubbed from each result.
     """
     items = list(routes)
     base = urlsplit(base_url)
@@ -140,7 +148,7 @@ def probe(
             results[index] = _skipped(route.label, method, url, "skipped: needs a value")
             continue
         try:
-            in_scope = _same_origin(base, urlsplit(url))
+            in_scope = same_origin(base, urlsplit(url))
         except ValueError:
             in_scope = False
         if not in_scope:
@@ -160,11 +168,12 @@ def probe(
             follow_redirects=False,
             timeout=timeout,
             transport=transport,
+            headers=dict(headers or {}),
         ) as client:
 
             def run(job: _Job) -> None:
                 gate.wait()
-                results[job.index] = _fetch(client, job.label, job.url, clock)
+                results[job.index] = _fetch(client, job.label, job.url, clock, secrets)
 
             with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
                 for _ in pool.map(run, jobs):
@@ -173,35 +182,56 @@ def probe(
     return [cast(ProbeResult, result) for result in results]
 
 
+def redact(text: str, secrets: Sequence[str]) -> str:
+    """Replace every secret in ``text`` with ``***``, longest first.
+
+    Longest first means a secret that contains another never leaves a residue
+    behind when the shorter one is replaced first. Blank entries are ignored so
+    an empty string cannot rewrite the whole text.
+    """
+    for secret in sorted((item for item in secrets if item), key=len, reverse=True):
+        text = text.replace(secret, "***")
+    return text
+
+
 def _ms(elapsed: float) -> str:
     return f"{elapsed:.0f}ms"
 
 
-def live_block(result: ProbeResult | None) -> str:
+def live_block(result: ProbeResult | None, *, authenticated: bool = False) -> str:
     """The skeptic's ``live`` block for one route: always one block, three shapes.
 
     Probed: status, elapsed, kept headers, the first ``LIVE_BODY_CHARS`` of the
     body. Recorded but skipped: the note, without pretending a request ran.
     No result at all: the literal "not probed", so the prompt shape never moves.
+    ``Authenticated:`` is always the block's last line: a 200 obtained with the
+    operator's own session is not the same claim as an anonymous 200.
     """
+    auth = f"Authenticated: {'yes' if authenticated else 'no'}"
     if result is None:
-        return LIVE_NOT_PROBED
+        return f"{LIVE_NOT_PROBED}\n{auth}"
     if result.note is not None:
-        return f"Live response: not sent ({result.note})"
+        return f"Live response: not sent ({result.note})\n{auth}"
     if result.status is None:
-        return f"Live response: no response ({result.error or 'unknown error'})"
+        return f"Live response: no response ({result.error or 'unknown error'})\n{auth}"
     headers = "; ".join(f"{name}={value}" for name, value in result.headers.items())
     return "\n".join(
         [
             f"Live response: {result.status} in {_ms(result.elapsed_ms)}",
             f"Headers: {headers}",
             f"Body: {result.body[:LIVE_BODY_CHARS]}",
+            auth,
         ]
     )
 
 
-def live_line(result: ProbeResult | None) -> str | None:
-    """The one-line ``Finding.live`` observation, or ``None`` when not probed."""
+def live_line(result: ProbeResult | None, *, authenticated: bool = False) -> str | None:
+    """The one-line ``Finding.live`` observation, or ``None`` when not probed.
+
+    ``authenticated`` marks a line that came from a request carrying the
+    operator's session, so a reader cannot mistake it for an anonymous answer.
+    A skip never sent a request, so it never carries the suffix.
+    """
     if result is None:
         return None
     if result.note is not None:
@@ -210,7 +240,8 @@ def live_line(result: ProbeResult | None) -> str | None:
         return f"no response ({result.error or 'unknown error'})"
     parts = [f"{result.status} in {_ms(result.elapsed_ms)}"]
     parts += [f"{name}={value}" for name, value in result.headers.items()]
-    return "; ".join(parts)
+    line = "; ".join(parts)
+    return f"{line}; authenticated" if authenticated else line
 
 
 def contacted(result: ProbeResult | None, base_url: str | None = None) -> bool:
@@ -232,7 +263,7 @@ def contacted(result: ProbeResult | None, base_url: str | None = None) -> bool:
     if base_url is None:
         return True
     try:
-        return _same_origin(urlsplit(base_url), urlsplit(result.url))
+        return same_origin(urlsplit(base_url), urlsplit(result.url))
     except ValueError:
         return False
 
@@ -258,7 +289,7 @@ def evidence_for(
         actual = urlsplit(entry.url)
     except ValueError:
         return None
-    if _same_origin(expected, actual) is False:
+    if same_origin(expected, actual) is False:
         return None
     if actual.query or actual.fragment:
         return None
@@ -281,29 +312,44 @@ def load_results(path: str | os.PathLike[str]) -> dict[str, ProbeResult]:
         return {}
 
 
-def write_results(path: str | os.PathLike[str], results: Sequence[ProbeResult]) -> None:
+def write_results(
+    path: str | os.PathLike[str],
+    results: Sequence[ProbeResult],
+    *,
+    secrets: Sequence[str] = (),
+) -> None:
     """Write one entry per result: atomic, sorted keys, route order, same bytes.
 
     The same results always produce the same file, so a resumed run that only
-    adds entries leaves the earlier ones byte for byte as they were.
+    adds entries leaves the earlier ones byte for byte as they were. The
+    serialised text is redacted once more, so no code path can write a secret.
     """
     file = Path(path)
     payload = {
         "routes": [
             {
-                "body": result.body,
+                "body": redact(result.body, secrets),
                 "elapsed_ms": result.elapsed_ms,
-                "error": result.error,
-                "headers": dict(result.headers),
+                "error": redact(result.error, secrets) if result.error else None,
+                "headers": {
+                    name: redact(value, secrets)
+                    for name, value in result.headers.items()
+                },
                 "method": result.method,
-                "note": result.note,
+                "note": redact(result.note, secrets) if result.note else None,
                 "route": result.route,
                 "status": result.status,
+                # Structural, built by us from the base and the route path.
+                # Redacting it would rename the route and make a resumed run
+                # fail to match its own evidence.
                 "url": result.url,
             }
             for result in results
         ]
     }
+    # Redaction happens on untrusted values only: serialised text is never
+    # scrubbed (a secret equal to a key would rename the schema), and identity
+    # fields are never scrubbed (a redacted URL would stop matching its route).
     text = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
     file.parent.mkdir(parents=True, exist_ok=True)
     temporary: str | None = None
@@ -357,11 +403,16 @@ def _origin(parts: SplitResult) -> tuple[str, str, int | None] | None:
         port = parts.port
     except ValueError:
         return None
-    return (scheme, (parts.hostname or "").lower(), port or DEFAULT_PORTS.get(scheme))
+    host = (parts.hostname or "").lower().rstrip(".")
+    # An explicit port is never the default, so ``:0`` cannot borrow ``:80``.
+    return (scheme, host, port if port is not None else DEFAULT_PORTS.get(scheme))
 
 
-def _same_origin(base: SplitResult, target: SplitResult) -> bool:
-    """True only when scheme, host and port all match the base."""
+def same_origin(base: SplitResult, target: SplitResult) -> bool:
+    """True only when scheme, host and port all match the base.
+
+    Exported so a HAR session keeps the same origin rule the prober enforces.
+    """
     return _origin(base) == _origin(target)
 
 
@@ -384,6 +435,7 @@ def _fetch(
     label: str,
     url: str,
     clock: Callable[[], float],
+    secrets: Sequence[str],
 ) -> ProbeResult:
     started = clock()
     try:
@@ -396,24 +448,65 @@ def _fetch(
             status=None,
             headers={},
             body="",
-            error=str(exc),
+            error=redact(str(exc), secrets),
             note=None,
             elapsed_ms=(clock() - started) * 1000.0,
         )
 
     elapsed_ms = (clock() - started) * 1000.0
-    headers = {name: response.headers[name] for name in KEPT_HEADERS if name in response.headers}
+    # The note names a host taken from the response, so it is untrusted text
+    # like a body: scrub it here, where the verifier reads it, not only where
+    # it is written.
+    note = _redirect_note(response, url)
     return ProbeResult(
         route=label,
         method="GET",
         url=url,
         status=response.status_code,
-        headers=headers,
-        body=_body_text(response)[:BODY_LIMIT],
+        headers=_kept_headers(response, secrets),
+        body=redact(_body_text(response), secrets)[:BODY_LIMIT],
         error=None,
-        note=_redirect_note(response, url),
+        note=redact(note, secrets) if note is not None else None,
         elapsed_ms=elapsed_ms,
     )
+
+
+def _kept_headers(
+    response: httpx.Response, secrets: Sequence[str] = ()
+) -> dict[str, str]:
+    """The evidence headers, with every secret and every cookie value masked.
+
+    A header can echo a credential just as a body can — a ``content-type`` that
+    carries a session id is rare but real — so every kept value is scrubbed,
+    not only ``set-cookie``. Cookie names and flags stay: a missing ``HttpOnly``
+    or ``Secure`` is the finding, and the value is the credential. A blank value
+    is kept as ``name=***`` because an empty session cookie is still evidence.
+    """
+    kept: dict[str, str] = {}
+    for name in KEPT_HEADERS:
+        if name == "set-cookie":
+            cookies = response.headers.get_list("set-cookie")
+            if cookies:
+                kept[name] = redact(_redact_set_cookie(cookies), secrets)
+        elif name in response.headers:
+            kept[name] = redact(response.headers[name], secrets)
+    return kept
+
+
+def _redact_set_cookie(cookies: Sequence[str]) -> str:
+    return ", ".join(_redact_cookie(cookie) for cookie in cookies)
+
+
+def _redact_cookie(cookie: str) -> str:
+    parts = [part.strip() for part in cookie.split(";")]
+    name, separator, _ = parts[0].partition("=")
+    if not separator:
+        return cookie
+    attributes = [part for part in parts[1:] if part]
+    redacted = f"{name.strip()}=***"
+    if attributes:
+        redacted += "; " + "; ".join(attributes)
+    return redacted
 
 
 def _body_text(response: httpx.Response) -> str:
