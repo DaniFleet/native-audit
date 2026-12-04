@@ -402,3 +402,15 @@ def test_403_probe_with_false_positive_is_a_drop_not_a_finding(
     assert len(stored) == 1
     assert stored[0]["endpoint"] == "GET /admin"
     assert stored[0]["live"] == "200 in 4ms; content-type=application/json"
+
+    # The same kept finding reaches CI, located at the handler that holds it.
+    sarif = json.loads((audit / "results.sarif").read_text(encoding="utf-8"))
+    [run] = sarif["runs"]
+    [result] = run["results"]
+    assert result["ruleId"] == "missing-authorization"
+    assert result["level"] == "error"
+    assert result["partialFingerprints"]["nativeAuditFindingId/v1"] == stored[0]["id"]
+    assert result["properties"]["live"] == "200 in 4ms; content-type=application/json"
+    location = result["locations"][0]["physicalLocation"]
+    assert location["artifactLocation"]["uri"] == "app.py"
+    assert location["region"]["startLine"] == 4

@@ -6,6 +6,7 @@ swaps in a local client and hunter stub.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -516,3 +517,29 @@ def test_scan_leaves_the_target_repo_byte_identical(
     assert code == 0
     assert after == before, "the scan wrote inside the target repo"
     assert (audit / "REPORT.md").exists()
+
+
+def test_a_scan_writes_sarif_beside_the_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    _route_repo(tmp_path)
+    _clean_env(monkeypatch, NATIVE_AUDIT_LLM_MODEL="stub")
+    monkeypatch.setattr(
+        "native_audit.llm.probe", lambda *a, **k: (True, "local model is reachable")
+    )
+    monkeypatch.setattr("native_audit.llm.LLMClient", _FakeClient)
+    monkeypatch.setattr("native_audit.orchestrator.Orchestrator", _HunterStub)
+    monkeypatch.setattr("native_audit.reporters.markdown.write_report", _fake_report)
+    monkeypatch.setattr("native_audit.sandbox.available", lambda: True)
+    audit = tmp_path.with_name(tmp_path.name + "-audit")
+
+    code = cli.main(
+        ["scan", "--repo", str(tmp_path), "--url", "http://127.0.0.1:8000", "--audit-dir", str(audit)]
+    )
+    out = capsys.readouterr().out
+
+    assert code == 0
+    assert f"sarif: {audit / 'results.sarif'}" in out, "the operator learns the CI artifact exists"
+    document = json.loads((audit / "results.sarif").read_text(encoding="utf-8"))
+    assert document["version"] == "2.1.0"
+    assert document["runs"][0]["tool"]["driver"]["name"] == "native-audit"

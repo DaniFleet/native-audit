@@ -198,6 +198,7 @@ def _audit(
         source_file_stats,
     )
     from .reporters.markdown import write_report
+    from .reporters.sarif import write_sarif
     from .scope_guard import ScopeGuard
     from .verifier import Verifier
 
@@ -515,6 +516,15 @@ def _audit(
             output_tokens=usage.output_tokens,
             stopped=stopped,
         )
+        # The same findings for a CI consumer. Written every run, beside the
+        # report, so an upload never depends on remembering a flag.
+        sarif = write_sarif(
+            audit_path / "results.sarif",
+            target=decision.value or url,
+            routes=routes,
+            findings=list(ledger.findings),
+            tool_version=__version__,
+        )
 
     print(
         f"scan done: {len(routes)} routes, {len(pairs)} candidates, "
@@ -525,6 +535,7 @@ def _audit(
         f"{usage.output_tokens} output tokens (~${spent:.4f} at guard prices)"
     )
     print(f"report: {report}")
+    print(f"sarif: {sarif}")
     return 0
 
 

@@ -9,12 +9,12 @@ live on a seeded stdlib target: 5 routes, 3/3 known bugs, 0 false positives, 8
 turns. Reviewer FAIL open on stop-reason wording; Daniel accepted the slice.
 M-04 (resume, unique finding ids, `native-audit resume`) passed review
 (round 3, PASS WITH FINDINGS) and is committed `356e3ef`. M-05 (read-only live probe) is in
-progress and committed `c0f3b41`: module, CLI wiring and live evidence on the
+committed `c0f3b41`: module, CLI wiring and live evidence on the
 finding, plus M-06 (session import, memory-only and redacted) is committed `8a0b01d`
-after three review rounds: 277 tests.
+after three review rounds, and M-07 (SARIF) passed review round 5 (PASS WITH FINDINGS) and is uncommitted: 312 tests.
 
-Next action: the Sprint 4 remainder (CDP bridge, SARIF).
-Nothing is pending a commit.
+Next action: commit M-07 on Daniel's go; then the Sprint 4 remainder (CDP bridge).
+M-07 is the only uncommitted work.
 
 ## What works
 
@@ -22,9 +22,12 @@ Nothing is pending a commit.
 - `.venv/bin/native-audit --version` → `native-audit 0.0.1`.
 - `.venv/bin/native-audit doctor` → tool/browser table, LLM endpoint, localhost-only Ollama probe.
   Exits 0 when Ollama is down and says so; installs nothing.
-- `.venv/bin/pytest -q` → `277 passed` (no external network: `httpx.MockTransport`,
+- `.venv/bin/pytest -q` → `312 passed` (no external network: `httpx.MockTransport`,
   registry tested against a fake PATH directory; the sandbox tests start a loopback listener
   and prove a confined local run cannot reach it).
+- SARIF (`reporters/sarif.py`): every scan that reaches the report writes `.audit/results.sarif` (2.1.0, one rule per
+  slugged class, level from severity, repo-relative `uri` and `startLine` when a route owns the
+  endpoint, finding id as the fingerprint). Deterministic: same ledger and route table, same bytes.
 - Scope lock (`scope_guard.py`): exact `--url` scheme+host+port and `--repo` real-path allowlist;
   refuses suffix hosts, userinfo, non-http(s), port drift, `..` and symlink escapes, bare-string
   commands, and URL/IP argv tokens outside the allowlist. Reasons only, never an exception.
@@ -147,7 +150,7 @@ Nothing is pending a commit.
   reads `*.py` under `--repo` only; secrets inside `.py` would still be excerpted.
 - Prompt portability is unproven beyond `openai/gpt-oss-120b`; excerpts are 90 lines/6 KB and may
   miss cross-file middleware.
-- CDP browser, HAR/JWT sessions and SARIF remain Sprint 4. No live host-tool run yet.
+- CDP browser remains the last Sprint 4 item. No live host-tool run yet.
 
 ## Sources
 
