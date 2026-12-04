@@ -10,10 +10,10 @@ turns. Reviewer FAIL open on stop-reason wording; Daniel accepted the slice.
 M-04 (resume, unique finding ids, `native-audit resume`) passed review
 (round 3, PASS WITH FINDINGS) and is committed `356e3ef`. M-05 (read-only live probe) is in
 progress and committed `c0f3b41`: module, CLI wiring and live evidence on the
-finding, plus M-06 (session import, memory-only and redacted) in progress,
-uncommitted: 277 tests.
+finding, plus M-06 (session import, memory-only and redacted) is committed `8a0b01d`
+after three review rounds: 277 tests.
 
-Next action: M-06 review round 2, then commit; then the Sprint 4 remainder (CDP bridge, SARIF).
+Next action: the Sprint 4 remainder (CDP bridge, SARIF).
 Nothing is pending a commit.
 
 ## What works
