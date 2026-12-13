@@ -199,3 +199,6 @@ Gate: `.venv/bin/pytest -q` → 140 passed; two-cwd probe exits 0 from both cwds
 
 Round 6 — PASS (2026-12-03)
 Review: GPT-6.2 Sol, round 3 of the confinement artifact, no findings. Checked the two-layer split, the read-only repo and single writable `.audit`, the relative-operand base, and the fallback reporting. Verdict closed as PASS; tree left uncommitted for Daniel.
+
+Publish name — decided (2026-12-13)
+Daniel: keep `native-audit`. SPEC section 9.1 closed; no rename sweep. No remote exists yet; publish waits on Daniel go.

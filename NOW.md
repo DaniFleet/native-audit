@@ -14,7 +14,7 @@ finding, plus M-06 (session import, memory-only and redacted) is committed `8a0b
 after three review rounds, and M-07 (SARIF) passed review round 5 (PASS WITH FINDINGS) and is committed
 `b728dc9`, and M-08 (CDP bridge) is committed `7ab77ca`: 344 tests.
 
-Next action: decide the publish name (SPEC section 9.1); no remote exists yet.
+Next action: create a remote and publish when Daniel says go. Prompt portability beyond the default model remains the known unproven edge.
 
 Nothing is pending a commit.
 
@@ -66,7 +66,7 @@ Nothing is pending a commit.
   prints one egress line (host, files, characters, no code) before the first model call. Groq uses
   `GROQ_API_KEY` from the environment only, model `NATIVE_AUDIT_MODEL` (default
   `openai/gpt-oss-120b`) and a live `/models` check.
-- Resume (`M-04`, uncommitted): `scope.json` carries typed `url`/`repo`; a `scan` whose ledger
+- Resume (`M-04`, committed `356e3ef`): `scope.json` carries typed `url`/`repo`; a `scan` whose ledger
   matches dispatches only pending routes and keeps every earlier finding, a mismatch exits 2 with
   the stored target named and no request spent, and `native-audit resume` replays the stored target
   and provider. A route turns `checked` only after its finding or drop is on disk, so a crash
@@ -76,7 +76,7 @@ Nothing is pending a commit.
   12 tests in `tests/test_cli_resume.py`. `bug_class` is required, so a pre-M-04 `.audit` no
   holding pre-M-04 findings no longer loads (an empty `findings.json` still opens) — the old
   `lab-target/.audit` is a gitignored Sprint 3 artifact; delete it rather than migrate.
-- Live probe (`M-05`, uncommitted, opt-in `--probe`): one GET per static route under `--url`,
+- Live probe (`M-05`, committed `c0f3b41`, opt-in `--probe`): one GET per static route under `--url`,
   in scope and under a request cap, so a finding can be checked against a real response. GET only;
   a route with a template marker or a query string is skipped (`needs a value`) because inventing a
   parameter is active testing; a redirect is recorded and never followed; `trust_env=False` so a
@@ -94,7 +94,7 @@ Nothing is pending a commit.
   Live run on `lab-target`: 3/3 kept, 0 dropped, 8 turns
   (~$0.0020), `Live: 200` on `/admin`, `Live: 400` on `/invoice` — the report states what answered,
   not what the claim wished.
-- Session import (`M-06`, uncommitted): `--har PATH` or `--bearer-env VAR` gives the probe the headers
+- Session import (`M-06`, committed `8a0b01d`): `--har PATH` or `--bearer-env VAR` gives the probe the headers
   for every in-scope request — memory only, never written, printed or sent to a model. A HAR entry
   counts only on the base scheme+host+port; only `cookie` and `authorization` are taken; the last
   matching entry wins. `scope.json` records the source (`har`, `env:VAR`), never a value. A run whose
@@ -144,7 +144,7 @@ Nothing is pending a commit.
   non-Linux fallback unexercised; read-only `/usr` and `/etc` visible in the sandbox; admitted git
   subcommands honour repo textconv; hosted `.py` excerpts may include secrets; prompt portability
   beyond `openai/gpt-oss-120b` unproven.
-- Resume is implemented (M-04, uncommitted): a `scan` into a `.audit` with the same url and repo
+- Resume is implemented (M-04, committed `356e3ef`): a `scan` into a `.audit` with the same url and repo
   dispatches only pending routes; a different target is refused before any model call and names the
   stored one. Findings take ids from a max+1 counter, so a second run cannot reuse `F-001`. Open
   edge: rescanning the same target after a fix keeps the old findings — use a new `--audit-dir`.
@@ -163,4 +163,4 @@ Nothing is pending a commit.
 
 - `master-at-arms/research/Strix/` — upstream study notes (blueprint moved here as `SPEC.md`);
   usestrix/strix, design reference only, no code copied, no publish under that name.
-- Working title `native-audit`; final name decided before Sprint 4 (`SPEC.md` §9).
+- Name: `native-audit` (decided 2026-12-13, SPEC section 9.1).

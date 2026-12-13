@@ -274,7 +274,7 @@ in-flight responses are discarded, no further call is admitted, and the CLI exit
 
 ## 9. Open questions
 
-1. **Publish name.** `native-audit` is a working title. Final name decided before Sprint 4. Never
+1. **Publish name.** `native-audit` (decided 2026-12-13). Never
    published under the Strix name.
 2. **First audit target (Sprint 3).** Purpose-built local vulnerable app, or one of our own repos.
    Decide before Sprint 3 starts.
