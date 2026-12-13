@@ -211,3 +211,6 @@ Daniel go: public repo https://github.com/DaniFleet/native-audit, MIT (Copyright
 
 Project called done — Daniel (2026-12-13)
 Close-out: SPEC Sprints 1-4 + M-09 built, published DaniFleet/native-audit (MIT), 348 tests. Residuals stand as documented in NOW.md (opencode-go live proof pending key export; portability proven only on gpt-oss-120b; version 0.0.1, no tagged release; documented sandbox/provider residuals). Moved incubator/strix -> active/strix.
+
+Live proof — opencode-go (2026-12-13)
+Daniel saved the key to the repo .env (gitignored); proof run via the na wrapper. Gateway auth + model listing proven (no x-opencode-org-id needed). Hunter produced 4 candidates on muse-ember-1.1-free; Skeptic verdicts were invalid JSON after retry on 3/4 (/admin, /invoice, /login dropped with reasons), /search kept HIGH with verbatim evidence. No false positives, no crash. Verdict: wiring proven live; portability gap is Skeptic strict-JSON discipline vs gpt-oss-120b (3/3 kept). Daniel: accept and document; project stays done.
