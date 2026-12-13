@@ -87,6 +87,21 @@ def _has_session(handler: BaseHTTPRequestHandler) -> bool:
 def profile(handler: BaseHTTPRequestHandler, _query: dict[str, list[str]]) -> tuple[int, str, str]:
     if not _has_session(handler):
         return 401, "text/plain", "sign in"
+
+
+def client_report(_handler: BaseHTTPRequestHandler, _query: dict[str, list[str]]) -> tuple[int, str, str]:
+    return 200, "application/json", json.dumps({"report": "client", "items": [1, 2, 3]})
+
+
+def spa(_handler: BaseHTTPRequestHandler, _query: dict[str, list[str]]) -> tuple[int, str, str]:
+    page = (
+        "<html><head><title>App</title></head><body><h1>App</h1>"
+        "<a href='/client-settings'>Settings</a>"
+        "<script>fetch('/api/client-report').then(r => r.json())"
+        ".then(d => { document.body.dataset.report = d.report; });</script>"
+        "</body></html>"
+    )
+    return 200, "text/html", page
     return 200, "application/json", json.dumps({"profile": "ok"})
 
 
@@ -124,8 +139,12 @@ ROUTES = {
     "/admin": (("GET",), admin),
     "/invoice": (("GET",), invoice),
     "/search": (("GET",), search),
+    "/spa": (("GET",), spa),
     "/profile": (("GET",), profile),
 }
+# Registered dynamically on purpose: static extraction reads the table above
+# literally, so this route exists for the browser bridge to find, not the parser.
+ROUTES["/api/client-" + "report"] = (("GET",), client_report)
 
 
 def main() -> None:

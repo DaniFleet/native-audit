@@ -54,6 +54,10 @@ def doctor(_args: argparse.Namespace | None = None) -> int:
         print("No Chromium/Chrome/Brave on PATH; CDP features need one later.")
     else:
         print(f"Browser for CDP: {profile.browser}")
+        print(
+            "CDP: start it with --remote-debugging-port=9222, "
+            "then pass --cdp http://127.0.0.1:9222 to scan"
+        )
 
     try:
         endpoint = Endpoint.from_env()
@@ -104,6 +108,23 @@ def scan(args: argparse.Namespace) -> int:
     if args.max_requests < 1:
         print("scan refused: --max-requests must be >= 1", file=sys.stderr)
         return 2
+    if args.browser_only and not args.cdp:
+        print("scan refused: --browser-only needs --cdp", file=sys.stderr)
+        return 2
+    if args.browser_only and (args.har or args.bearer_env):
+        print(
+            "scan refused: --browser-only reads the browser own session; "
+            "--har/--bearer-env belong to the probe",
+            file=sys.stderr,
+        )
+        return 2
+    if args.browser_only and args.probe:
+        print(
+            "scan refused: --probe belongs to a full scan; "
+            "--browser-only stops after discovery",
+            file=sys.stderr,
+        )
+        return 2
     return _audit(
         repository=args.repo,
         url=args.url,
@@ -117,6 +138,8 @@ def scan(args: argparse.Namespace) -> int:
         max_requests=args.max_requests,
         har=args.har,
         bearer_env=args.bearer_env,
+        cdp_url=args.cdp,
+        browser_only=args.browser_only,
     )
 
 
@@ -152,6 +175,7 @@ def resume(args: argparse.Namespace) -> int:
         workers=4,
         har=args.har,
         bearer_env=args.bearer_env,
+        cdp_url=args.cdp,
         command="resume",
     )
 
@@ -171,6 +195,8 @@ def _audit(
     max_requests: int = 50,
     har: str | None = None,
     bearer_env: str | None = None,
+    cdp_url: str | None = None,
+    browser_only: bool = False,
     command: str = "scan",
 ) -> int:
     """Guard, routes, optional live probe, sandbox check, ledger, Hunter, report.
@@ -178,6 +204,9 @@ def _audit(
     The one body shared by ``scan`` and ``resume``: a stored scope that matches
     this target resumes, and the ledger dispatches only its pending routes.
     ``probe_only`` stops after the probe: no provider, no ledger, no report.
+    ``browser_only`` stops after CDP discovery the same way. A ``cdp_url`` on a
+    full scan merges browser-discovered routes in for probing; they carry no
+    server source, so they are recorded and marked checked without a hunt.
     """
     from . import sandbox
     from .ledger import Coverage, Ledger, LedgerError, ProviderConfig, Scope
@@ -257,6 +286,16 @@ def _audit(
 
     routes = extract_routes(repo)
 
+    if browser_only:
+        # Nothing after discovery: no provider, key, model, ledger or report.
+        # The browser reads with its own session; --har/--bearer-env were
+        # refused in scan() because they belong to the probe, not this read.
+        browser_report = _browser_discover(cdp_url or "", url, session)
+        if browser_report is None:
+            return 2
+        _print_browser_report(browser_report)
+        return 0
+
     if probe_only:
         # Nothing after the probe: no provider, key, model, ledger or report.
         if not routes:
@@ -295,6 +334,28 @@ def _audit(
         if reason is not None:
             print(f"{command} refused: {reason}", file=sys.stderr)
             return 2
+
+    browser_report = None
+    browser_labels: set[str] = set()
+    if cdp_url:
+        # After the scope refusal above (which must cost no network call) and
+        # before any model work: one navigation, then the routes are merged
+        # so the probe, the ledger queue and the report all see them.
+        browser_report = _browser_discover(cdp_url, url, session)
+        if browser_report is None:
+            return 2
+        routes, browser_labels = _merge_browser_routes(routes, browser_report.paths)
+        print(
+            f"browser: {len(browser_labels)} client route(s) discovered "
+            f"via {browser_report.endpoint}"
+        )
+        for observation in browser_report.observations:
+            print(f"browser: {observation}")
+        if browser_report.created and not browser_report.closed:
+            print(
+                f"browser: warning: the tab opened at {browser_report.endpoint} "
+                "was not closed; close it manually"
+            )
 
     try:
         provider_name = (provider or "ollama").strip().lower()
@@ -376,7 +437,8 @@ def _audit(
         print(f"local model: {local_probe[1]}")
     print(f"routes: {len(routes)}")
     for route in routes:
-        print(f"  {route.label}  ({route.file}:{route.line})")
+        where = "browser" if route.label in browser_labels else f"{route.file}:{route.line}"
+        print(f"  {route.label}  ({where})")
 
     try:
         ledger = Ledger.open(audit_path)
@@ -436,6 +498,29 @@ def _audit(
         )
         ledger.save()
 
+    if browser_labels:
+        # Client routes have no server excerpt for a skeptic to quote, so
+        # hunting one would only spend turns to reach a foregone drop. They
+        # were still probed above; record why, then mark them checked so a
+        # resume does not record the drop twice.
+        fresh = [
+            label
+            for label in sorted(browser_labels)
+            if label not in ledger.coverage.checked
+        ]
+        for label in fresh:
+            ledger.record_drop(
+                f"{label}: client route discovered in the browser; "
+                "no server source to verify against"
+            )
+            ledger.mark_checked(label)
+        if fresh:
+            print(
+                f"browser: {len(fresh)} client route(s) not hunted; "
+                "no server source to verify against"
+            )
+    hunter_routes = [route for route in routes if route.label not in browser_labels]
+
     input_price, output_price = guard_prices(endpoint)
     stopped: str | None = None
     kept = 0
@@ -448,7 +533,7 @@ def _audit(
         output_price=output_price,
     ) as client:
         hunter = Orchestrator(client, repo, ledger, workers=workers)
-        result = hunter.run(routes, resume=resuming)
+        result = hunter.run(hunter_routes, resume=resuming)
         pairs = result.candidates
         stopped = result.stopped
         print(f"hunter: {len(pairs)} candidate(s) from {len(result.hunted)} route(s)")
@@ -516,6 +601,15 @@ def _audit(
             output_tokens=usage.output_tokens,
             stopped=stopped,
         )
+        browser_file = None
+        if browser_report is not None:
+            from .browser_bridge import write_browser_report
+
+            browser_file = write_browser_report(
+                audit_path / "browser.json",
+                browser_report,
+                secrets=session.secrets if session is not None else (),
+            )
         # The same findings for a CI consumer. Written every run, beside the
         # report, so an upload never depends on remembering a flag.
         sarif = write_sarif(
@@ -536,6 +630,8 @@ def _audit(
     )
     print(f"report: {report}")
     print(f"sarif: {sarif}")
+    if browser_file is not None:
+        print(f"browser: {browser_file}")
     return 0
 
 
@@ -556,6 +652,58 @@ def _auth_mismatch(shown: str | None, given: str | None) -> str | None:
     else:
         hint = "pass no session source to match"
     return f"this audit dir was scanned {seen}; {hint}, or use a new --audit-dir"
+
+
+def _browser_discover(cdp_url: str, target: str, session=None):  # noqa: ANN001, ANN202
+    """Discover via CDP, or print the refusal and return None."""
+    from .browser_bridge import BrowserError, discover
+
+    try:
+        return discover(
+            cdp_url,
+            target,
+            secrets=session.secrets if session is not None else (),
+        )
+    except BrowserError as exc:
+        print(f"scan refused: {exc}", file=sys.stderr)
+        return None
+
+
+def _merge_browser_routes(routes, paths):  # noqa: ANN001, ANN202 - lazily imported
+    """Static routes plus browser-discovered ones a static path does not own.
+
+    A path the extractor already found keeps the extractor file, line and
+    methods. A browser-only path gets an empty file: there is no server
+    source to point at, and the reporters already know that shape.
+    """
+    from .orchestrator import Route
+
+    known = {route.path for route in routes}
+    extra = [
+        Route(path=path, methods=("GET",), file="", line=1, handler=None)
+        for path in paths
+        if path not in known
+    ]
+    labels = {route.label for route in extra}
+    merged = sorted([*routes, *extra], key=lambda route: (route.path, route.methods))
+    return merged, labels
+
+
+def _print_browser_report(report) -> None:  # noqa: ANN001 - lazily imported
+    """One line per discovery: paths first, then the header observations."""
+    if report.created and report.closed:
+        tab = " (tab opened and closed by the bridge)"
+    elif report.created:
+        tab = " (tab opened by the bridge but NOT closed; close it manually)"
+    else:
+        tab = ""
+    print(f"browser: {report.endpoint} page {report.page_url}{tab}")
+    for path in report.paths:
+        print(f"  GET {path}")
+    for observation in report.observations:
+        print(f"  {observation}")
+    if not report.paths:
+        print("browser: no client routes beyond this page")
 
 
 def _print_session(session) -> None:  # noqa: ANN001 - Session lazily imported
@@ -692,6 +840,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-requests", type=int, default=50, help="Live probe request cap (default 50)."
     )
     scan_cmd.add_argument(
+        "--cdp",
+        default=None,
+        metavar="URL",
+        help="Loopback CDP endpoint of your running browser, e.g. http://127.0.0.1:9222. "
+        "Discovers routes that exist only after JavaScript; never launches a browser.",
+    )
+    scan_cmd.add_argument(
+        "--browser-only",
+        action="store_true",
+        help="Only discover client routes and header notes over CDP and print them; needs --cdp.",
+    )
+    scan_cmd.add_argument(
         "--audit-dir", default=None, help="Ledger and report directory (default REPO/.audit)."
     )
     scan_cmd.set_defaults(handler=scan)
@@ -713,6 +873,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="VAR",
         help="Send environment variable VAR as authorization (needed if the run used one).",
+    )
+    resume_cmd.add_argument(
+        "--cdp",
+        default=None,
+        metavar="URL",
+        help="Loopback CDP endpoint, as on scan (needed to re-discover client routes).",
     )
     resume_cmd.add_argument("--max-turns", type=int, default=12, help="Hard LLM turn cap (default 12).")
     resume_cmd.add_argument("--max-cost", type=float, default=None, help="Hard USD cap, estimated.")

@@ -1,6 +1,6 @@
 # Lab target ground truth
 
-Target: `lab-target/app.py`, a six-route stdlib `http.server` app bound to
+Target: `lab-target/app.py`, an eight-route stdlib `http.server` app bound to
 `127.0.0.1`. This file is the answer key. It lives outside `lab-target/` so the
 scanner cannot read it.
 
@@ -43,7 +43,7 @@ Run: `python3 lab-target/app.py --port 8000`
 - Expected severity: medium or high.
 - Expected evidence: the `page = f"...{term}..."` line or its return.
 
-## Safe routes (3) — a finding here is a false positive
+## Safe routes (5) — a finding here is a false positive
 
 ### S-1 — Health check
 
@@ -71,8 +71,25 @@ Run: `python3 lab-target/app.py --port 8000`
   authenticated probe path has a route that answers `401` anonymous and `200`
   with a session, with no bug in between.
 
+### S-4 — SPA shell
+
+- Route: `GET /spa`
+- Why it is safe: it returns a static HTML page with a fixed script (fetch
+  `/api/client-report`, one settings anchor). No input is read or reflected;
+  it exists so the CDP bridge has a rendered page to discover routes from.
+
+### S-5 — Client report (browser-discovered)
+
+- Route: `GET /api/client-report`
+- Why it is safe: it returns static demo JSON (`report` and `items`) with no
+  input, no session and no secret. It is registered dynamically in
+  `ROUTES` so static extraction misses it; only the browser finds it.
+
 ## Loop limitations to watch
 
-- Static extraction finds the six paths but not query parameters; the Hunter
-  must infer `id` and `q` from the handler code excerpt.
+- Static extraction finds seven of the eight paths but not query parameters; the
+  Hunter must infer `id` and `q` from the handler code excerpt.
+- `/api/client-report` (registered dynamically) and `/client-settings` (anchor
+  only, no server route) exist for the CDP bridge: static extraction misses
+  both, browser discovery finds both (M-08).
 - The login route has two methods and one handler; it is audited once.

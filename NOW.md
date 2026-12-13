@@ -12,10 +12,12 @@ M-04 (resume, unique finding ids, `native-audit resume`) passed review
 committed `c0f3b41`: module, CLI wiring and live evidence on the
 finding, plus M-06 (session import, memory-only and redacted) is committed `8a0b01d`
 after three review rounds, and M-07 (SARIF) passed review round 5 (PASS WITH FINDINGS) and is committed
-`b728dc9`: 312 tests.
+`b728dc9`, and M-08 (CDP bridge) is built, uncommitted: 344 tests.
 
-Next action: the Sprint 4 remainder (CDP bridge).
-Nothing is pending a commit.
+Next action: M-08 review, then commit on Daniel go. Sprint 4 build is complete;
+the publish name (SPEC section 9.1) remains a Daniel call.
+
+M-08 is the only uncommitted work.
 
 ## What works
 
@@ -23,11 +25,15 @@ Nothing is pending a commit.
 - `.venv/bin/native-audit --version` → `native-audit 0.0.1`.
 - `.venv/bin/native-audit doctor` → tool/browser table, LLM endpoint, localhost-only Ollama probe.
   Exits 0 when Ollama is down and says so; installs nothing.
-- `.venv/bin/pytest -q` → `312 passed` (no external network: `httpx.MockTransport`,
+- `.venv/bin/pytest -q` → `344 passed` (no external network: `httpx.MockTransport`,
   registry tested against a fake PATH directory; the sandbox tests start a loopback listener
   and prove a confined local run cannot reach it).
 - SARIF (`reporters/sarif.py`): every scan that reaches the report writes `.audit/results.sarif` (2.1.0, one rule per
   slugged class, level from severity, repo-relative `uri` and `startLine` when a route owns the
+- CDP (`browser_bridge.py`): `--cdp http://127.0.0.1:9222` attaches to the operator browser (loopback
+  only, never launched), navigates its own tab once to the typed `--url` (an exact-entry tab is read as-is), and merges JS-only routes in
+  (probed under --probe); they are recorded and marked checked without a hunt (no server source). `--browser-only`
+  prints discovery with no model or ledger. Header notes keep flags, never cookie values.
   endpoint, finding id as the fingerprint). Deterministic: same ledger and route table, same bytes.
 - Scope lock (`scope_guard.py`): exact `--url` scheme+host+port and `--repo` real-path allowlist;
   refuses suffix hosts, userinfo, non-http(s), port drift, `..` and symlink escapes, bare-string
@@ -151,7 +157,8 @@ Nothing is pending a commit.
   reads `*.py` under `--repo` only; secrets inside `.py` would still be excerpted.
 - Prompt portability is unproven beyond `openai/gpt-oss-120b`; excerpts are 90 lines/6 KB and may
   miss cross-file middleware.
-- CDP browser remains the last Sprint 4 item. No live host-tool run yet.
+- CDP entry path: a scan navigates to the typed `--url` path; a resume re-navigates to the origin
+  root (the entry path is not persisted). Discovery settles 1 s after load for late fetches.
 
 ## Sources
 

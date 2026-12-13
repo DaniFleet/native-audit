@@ -9,12 +9,13 @@ is absolute on any host keeps only its file name, because a CI artifact must not
 **Not:** no Docker image, no bundled browser, no exploitation, brute force or discovery outside the
 allowlist. Scope and lab rules are in `SPEC.md` §8.
 
-**Status:** Sprint 4 in progress. `native-audit scan` runs the Hunter/Skeptic loop over a scoped
+**Status:** Sprint 4 built. `native-audit scan` runs the Hunter/Skeptic loop over a scoped
 repo, probes each route live, resumes a crashed run, imports a session the operator already has,
-and writes `REPORT.md` plus `results.sarif`. The CDP browser bridge is the last Sprint 4 item.
+and writes `REPORT.md` plus `results.sarif` (and `browser.json` with `--cdp`). Sprint 4 is built,
+CDP included: `--browser-only` proves browser discovery against a lab target with no model call.
 Live state and measured weight are in `NOW.md`, not assumed.
 
-**Name:** `native-audit` is a working title; final name before Sprint 4. This came from a study of
+**Name:** `native-audit` is a working title; final name decided before publish. This came from a study of
 upstream `usestrix/strix` (design reference, no code copied) and must not be published under that
 name.
 

@@ -133,6 +133,9 @@ argparse, so `typer`, `rich`, `click` and `pygments` are absent.
 
 * CDP bridge over `websockets` to a local browser started with `--remote-debugging-port=9222`. Reads
   rendered React/Vue DOM, extracts client-side routes, checks CSP/CORS/cookie flags. No Playwright.
+  Built shape (M-08): loopback endpoint only, one navigation to the typed `--url`, same-origin
+  exact-entry tab attached read-only or own tab created-and-closed, discovered routes merged in (probed under --probe) and recorded without
+  a hunt, `browser.json` beside `probe.json`, and `--browser-only` for a model-free proof.
 * Session manager: `--har PATH` or `--bearer-env VAR`, so authenticated endpoints are not skipped.
   The session is memory only: `scope.json` records the source (`har`, `env:VAR`), never a value. A
   HAR contributes only `cookie` and `authorization` from entries on the target's scheme+host+port.
