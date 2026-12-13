@@ -205,3 +205,6 @@ Daniel: keep `native-audit`. SPEC section 9.1 closed; no rename sweep. No remote
 
 M-09 — opencode-go provider (2026-12-13)
 Daniel: use opencode-go/muse-ember-1.1-free. Endpoint verified locally (`opencode api get /api/provider` -> https://opencode.ai/inference/go/openai/v1, openai-compatible package) and by HTTPS probes: plain POST works; gateway returns 400 MissingSessionID without x-opencode-session, then 401 Invalid credential with any stable session value + bad key. Implementation: provider added to PROVIDERS/HOSTED_PROVIDERS/CLI choices, default model muse-ember-1.1-free, per-endpoint generated session id sent as header, key from NATIVE_AUDIT_LLM_API_KEY, unpriced fallback pricing unchanged. Live scan pending Daniel exporting the key. 348 tests. Committed bf660b1.
+
+Publish — DaniFleet/native-audit (2026-12-13)
+Daniel go: public repo https://github.com/DaniFleet/native-audit, MIT (Copyright (c) 2026 Daniel-Osman). Pre-push history scan clean: no suspicious filenames, no key shapes in any commit. Remote main == local f1801ac at publish; this record commit pushed on top.

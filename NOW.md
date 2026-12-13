@@ -12,9 +12,9 @@ M-04 (resume, unique finding ids, `native-audit resume`) passed review
 committed `c0f3b41`: module, CLI wiring and live evidence on the
 finding, plus M-06 (session import, memory-only and redacted) is committed `8a0b01d`
 after three review rounds, and M-07 (SARIF) passed review round 5 (PASS WITH FINDINGS) and is committed
-`b728dc9`, and M-08 (CDP bridge) is committed `7ab77ca` (344 tests), and M-09 (opencode-go provider, `muse-ember-1.1-free` default) is committed `bf660b1`: 348 tests.
+`b728dc9`, and M-08 (CDP bridge) is committed `7ab77ca` (344 tests), and M-09 (opencode-go provider, `muse-ember-1.1-free` default) is committed `bf660b1`: 348 tests. Published at `DaniFleet/native-audit` (MIT) on 2026-12-13.
 
-Next action: publish when Daniel says go (no remote yet). Live-proof opencode-go by exporting NATIVE_AUDIT_LLM_API_KEY and scanning lab-target; portability still proven only on gpt-oss-120b.
+Next action: live-proof opencode-go by exporting NATIVE_AUDIT_LLM_API_KEY and scanning lab-target; portability still proven only on gpt-oss-120b.
 
 Nothing is pending a commit.
 
