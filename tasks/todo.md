@@ -208,3 +208,6 @@ Daniel: use opencode-go/muse-ember-1.1-free. Endpoint verified locally (`opencod
 
 Publish — DaniFleet/native-audit (2026-12-13)
 Daniel go: public repo https://github.com/DaniFleet/native-audit, MIT (Copyright (c) 2026 Daniel-Osman). Pre-push history scan clean: no suspicious filenames, no key shapes in any commit. Remote main == local f1801ac at publish; this record commit pushed on top.
+
+Project called done — Daniel (2026-12-13)
+Close-out: SPEC Sprints 1-4 + M-09 built, published DaniFleet/native-audit (MIT), 348 tests. Residuals stand as documented in NOW.md (opencode-go live proof pending key export; portability proven only on gpt-oss-120b; version 0.0.1, no tagged release; documented sandbox/provider residuals). Moved incubator/strix -> active/strix.

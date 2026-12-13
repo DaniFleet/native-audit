@@ -3,7 +3,7 @@
 Index: `native-audit` — lean, Docker-free grey-box security audit agent (Python 3.11+;
 `httpx`, `pydantic`, `websockets`, CLI on argparse; host tools found with `shutil.which`).
 
-Status: 🟡 Incubator — Sprint 3 ACCEPTED and committed `fb43a1a`: Hunter/Skeptic loop
+Status: ✅ Complete — published 2026-12-13 at `DaniFleet/native-audit` (MIT); Sprints 1-4 + M-09 built. Sprint 3 ACCEPTED and committed `fb43a1a`: Hunter/Skeptic loop
 (`orchestrator.py`, `verifier.py`, `reporters/markdown.py`, `cli.py scan`) proven
 live on a seeded stdlib target: 5 routes, 3/3 known bugs, 0 false positives, 8
 turns. Reviewer FAIL open on stop-reason wording; Daniel accepted the slice.
@@ -14,7 +14,7 @@ finding, plus M-06 (session import, memory-only and redacted) is committed `8a0b
 after three review rounds, and M-07 (SARIF) passed review round 5 (PASS WITH FINDINGS) and is committed
 `b728dc9`, and M-08 (CDP bridge) is committed `7ab77ca` (344 tests), and M-09 (opencode-go provider, `muse-ember-1.1-free` default) is committed `bf660b1`: 348 tests. Published at `DaniFleet/native-audit` (MIT) on 2026-12-13.
 
-Next action: live-proof opencode-go by exporting NATIVE_AUDIT_LLM_API_KEY and scanning lab-target; portability still proven only on gpt-oss-120b.
+Next action: none — project called done by Daniel 2026-12-13. Residuals below stand; the opencode-go live proof can still be run by exporting the key.
 
 Nothing is pending a commit.
 
