@@ -16,6 +16,8 @@ from native_audit.llm import (
     DEFAULT_HOSTED_PRICES,
     DEFAULT_MAX_TOKENS,
     DEFAULT_OLLAMA_BASE,
+    DEFAULT_OPENCODE_GO_BASE,
+    DEFAULT_OPENCODE_GO_MODEL,
     DEFAULT_OPENROUTER_BASE,
     GROQ_PRICES,
     Endpoint,
@@ -350,6 +352,7 @@ def test_input_only_priced_parallel_calls_stay_within_the_cap() -> None:
 def test_every_provider_payload_carries_max_tokens() -> None:
     providers = (
         ("openrouter", DEFAULT_OPENROUTER_BASE),
+        ("opencode-go", DEFAULT_OPENCODE_GO_BASE),
         ("groq", DEFAULT_GROQ_BASE),
         ("openai", "https://api.openai.com"),
         ("anthropic", DEFAULT_ANTHROPIC_BASE),
@@ -503,3 +506,26 @@ def test_probe_never_leaves_localhost() -> None:
     )
     assert not ok
     assert "localhost only" in detail
+
+def test_opencode_go_from_env_defaults_and_session_header() -> None:
+    endpoint = Endpoint.from_env({}, provider="opencode-go")
+    assert endpoint.base_url == DEFAULT_OPENCODE_GO_BASE
+    assert endpoint.model == DEFAULT_OPENCODE_GO_MODEL
+    assert endpoint.session_id
+    headers = endpoint.headers
+    assert headers["x-opencode-session"] == endpoint.session_id
+    assert "authorization" not in headers
+    keyed = Endpoint.from_env({"NATIVE_AUDIT_LLM_API_KEY": "k"}, provider="opencode-go")
+    assert keyed.headers["authorization"] == "Bearer k"
+
+
+def test_opencode_go_session_is_stable_per_endpoint() -> None:
+    first = Endpoint("opencode-go", DEFAULT_OPENCODE_GO_BASE, model="m")
+    second = Endpoint("opencode-go", DEFAULT_OPENCODE_GO_BASE, model="m")
+    assert first.headers["x-opencode-session"] == first.headers["x-opencode-session"]
+    assert first.session_id != second.session_id
+
+
+def test_other_providers_send_no_session_header() -> None:
+    endpoint = Endpoint("groq", DEFAULT_GROQ_BASE, model="m", api_key="k")
+    assert "x-opencode-session" not in endpoint.headers

@@ -15,9 +15,6 @@ and writes `REPORT.md` plus `results.sarif` (and `browser.json` with `--cdp`). S
 CDP included: `--browser-only` proves browser discovery against a lab target with no model call.
 Live state and measured weight are in `NOW.md`, not assumed.
 
-**Name:** `native-audit` is a working title; final name decided before publish. This came from a study of
-upstream `usestrix/strix` (design reference, no code copied) and must not be published under that
-name.
+**Name:** `native-audit` (decided 2026-12-13). Built from a study of upstream `usestrix/strix` (design reference only, no code copied); never published under that name.
 
-**Gates:** `SPEC.md` §9 holds the open decisions (name, first audit target, LLM default, SARIF
-scope).
+**Gates:** `SPEC.md` section 9 decisions are all closed (name, first audit target, LLM default, SARIF scope).

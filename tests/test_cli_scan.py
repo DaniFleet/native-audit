@@ -543,3 +543,31 @@ def test_a_scan_writes_sarif_beside_the_report(
     document = json.loads((audit / "results.sarif").read_text(encoding="utf-8"))
     assert document["version"] == "2.1.0"
     assert document["runs"][0]["tool"]["driver"]["name"] == "native-audit"
+
+
+def test_missing_opencode_go_key_refuses_clearly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    _clean_env(monkeypatch)
+
+    def bomb(*args: object, **kwargs: object) -> object:
+        raise AssertionError("model listing ran without a key")
+
+    monkeypatch.setattr("native_audit.llm.model_available", bomb)
+
+    code = cli.main(
+        [
+            "scan",
+            "--repo",
+            str(tmp_path),
+            "--url",
+            "http://127.0.0.1:8000",
+            "--provider",
+            "opencode-go",
+            "--audit-dir",
+            str(tmp_path.with_name(tmp_path.name + "-audit")),
+        ]
+    )
+
+    assert code == 2
+    assert "NATIVE_AUDIT_LLM_API_KEY" in capsys.readouterr().err

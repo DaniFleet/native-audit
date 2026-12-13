@@ -807,7 +807,7 @@ def build_parser() -> argparse.ArgumentParser:
     scan_cmd.add_argument("--url", required=True, help="Exact http(s) target to allow.")
     scan_cmd.add_argument(
         "--provider",
-        choices=("ollama", "openai", "anthropic", "groq", "openrouter"),
+        choices=("ollama", "openai", "anthropic", "groq", "openrouter", "opencode-go"),
         default=None,
         help="Model provider; default ollama (local). A hosted provider must be named here.",
     )

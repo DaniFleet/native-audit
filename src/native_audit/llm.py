@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import threading
+import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -21,6 +22,11 @@ DEFAULT_OLLAMA_BASE = "http://localhost:11434"
 DEFAULT_ANTHROPIC_BASE = "https://api.anthropic.com"
 DEFAULT_GROQ_BASE = "https://api.groq.com/openai/v1"
 DEFAULT_OPENROUTER_BASE = "https://openrouter.ai/api/v1"
+DEFAULT_OPENCODE_GO_BASE = "https://opencode.ai/inference/go/openai/v1"
+# Probed live 2026-12-13: HTTPS chat completions work directly, but the
+# gateway rejects requests without an x-opencode-session header before it
+# checks credentials; any stable value routes. NATIVE_AUDIT_MODEL overrides.
+DEFAULT_OPENCODE_GO_MODEL = "muse-ember-1.1-free"
 # Verified live against /v1/models on 2026-12-03. NATIVE_AUDIT_MODEL overrides it.
 DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
 # Guard prices in USD per million tokens, an estimate for --max-cost only.
@@ -34,13 +40,14 @@ GROQ_PRICES = {
 DEFAULT_HOSTED_PRICES = (3.00, 15.00)
 CHAT_PATH = "/v1/chat/completions"
 MESSAGES_PATH = "/v1/messages"
-PROVIDERS = ("ollama", "openai", "anthropic", "groq", "openrouter")
-HOSTED_PROVIDERS = frozenset({"groq", "openai", "anthropic", "openrouter"})
+PROVIDERS = ("ollama", "openai", "anthropic", "groq", "openrouter", "opencode-go")
+HOSTED_PROVIDERS = frozenset({"groq", "openai", "anthropic", "openrouter", "opencode-go"})
 CONVENTIONAL_KEYS = {
     "openai": "OPENAI_API_KEY",
     "anthropic": "ANTHROPIC_API_KEY",
     "groq": "GROQ_API_KEY",
     "openrouter": "OPENROUTER_API_KEY",
+    "opencode-go": "NATIVE_AUDIT_LLM_API_KEY",
 }
 ANTHROPIC_VERSION = "2023-06-01"
 DEFAULT_MAX_TOKENS = 1024
@@ -81,10 +88,13 @@ class Endpoint:
     base_url: str
     model: str | None = None
     api_key: str | None = None
+    session_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.provider not in PROVIDERS:
             raise LLMError(f"unknown provider {self.provider!r}; expected one of {', '.join(PROVIDERS)}")
+        if self.provider == "opencode-go" and not self.session_id:
+            object.__setattr__(self, "session_id", uuid.uuid4().hex)
         if not self.base_url.strip():
             raise LLMError("empty base URL")
 
@@ -102,7 +112,7 @@ class Endpoint:
         hosted model on its own. ``groq`` defaults to
         ``https://api.groq.com/openai/v1``, reads its key from ``GROQ_API_KEY``
         only, and takes its model from ``NATIVE_AUDIT_MODEL`` (falling back to
-        ``NATIVE_AUDIT_LLM_MODEL``), defaulting to :data:`DEFAULT_GROQ_MODEL`.
+        ``NATIVE_AUDIT_LLM_MODEL``), defaulting to :data:`DEFAULT_GROQ_MODEL`. ``opencode-go`` defaults its base and model the same way (model :data:`DEFAULT_OPENCODE_GO_MODEL`), reads its key from ``NATIVE_AUDIT_LLM_API_KEY`` only, and sends a generated ``x-opencode-session`` header.
         """
         source = os.environ if env is None else env
         if provider is None:
@@ -127,6 +137,8 @@ class Endpoint:
                 base = DEFAULT_GROQ_BASE
             elif provider == "openrouter":
                 base = DEFAULT_OPENROUTER_BASE
+            elif provider == "opencode-go":
+                base = DEFAULT_OPENCODE_GO_BASE
             else:
                 base = DEFAULT_OLLAMA_BASE
 
@@ -142,6 +154,8 @@ class Endpoint:
         )
         if provider == "groq":
             model = model or DEFAULT_GROQ_MODEL
+        if provider == "opencode-go":
+            model = model or DEFAULT_OPENCODE_GO_MODEL
         return cls(provider=provider, base_url=base, model=model, api_key=api_key)
 
     @property
@@ -172,6 +186,8 @@ class Endpoint:
                 headers["anthropic-version"] = ANTHROPIC_VERSION
             else:
                 headers["authorization"] = f"Bearer {self.api_key}"
+        if self.provider == "opencode-go" and self.session_id:
+            headers["x-opencode-session"] = self.session_id
         return headers
 
     def describe(self) -> str:
@@ -384,7 +400,7 @@ def model_available(
     except httpx.HTTPError as exc:
         return False, f"cannot reach {endpoint.models_url}: {type(exc).__name__}"
     if response.status_code == 401:
-        return False, "the provider rejected the key (HTTP 401); check GROQ_API_KEY"
+        return False, f"the provider rejected the key (HTTP 401); check {CONVENTIONAL_KEYS.get(endpoint.provider, 'the API key environment variable')}"
     if response.status_code == 403:
         return False, "the provider refused the key (HTTP 403)"
     if not response.is_success:
