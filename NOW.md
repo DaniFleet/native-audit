@@ -12,12 +12,11 @@ M-04 (resume, unique finding ids, `native-audit resume`) passed review
 committed `c0f3b41`: module, CLI wiring and live evidence on the
 finding, plus M-06 (session import, memory-only and redacted) is committed `8a0b01d`
 after three review rounds, and M-07 (SARIF) passed review round 5 (PASS WITH FINDINGS) and is committed
-`b728dc9`, and M-08 (CDP bridge) is built, uncommitted: 344 tests.
+`b728dc9`, and M-08 (CDP bridge) is committed `7ab77ca`: 344 tests.
 
-Next action: M-08 review, then commit on Daniel go. Sprint 4 build is complete;
-the publish name (SPEC section 9.1) remains a Daniel call.
+Next action: decide the publish name (SPEC section 9.1); no remote exists yet.
 
-M-08 is the only uncommitted work.
+Nothing is pending a commit.
 
 ## What works
 
