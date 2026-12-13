@@ -202,3 +202,6 @@ Review: GPT-6.2 Sol, round 3 of the confinement artifact, no findings. Checked t
 
 Publish name — decided (2026-12-13)
 Daniel: keep `native-audit`. SPEC section 9.1 closed; no rename sweep. No remote exists yet; publish waits on Daniel go.
+
+M-09 — opencode-go provider (2026-12-13)
+Daniel: use opencode-go/muse-ember-1.1-free. Endpoint verified locally (`opencode api get /api/provider` -> https://opencode.ai/inference/go/openai/v1, openai-compatible package) and by HTTPS probes: plain POST works; gateway returns 400 MissingSessionID without x-opencode-session, then 401 Invalid credential with any stable session value + bad key. Implementation: provider added to PROVIDERS/HOSTED_PROVIDERS/CLI choices, default model muse-ember-1.1-free, per-endpoint generated session id sent as header, key from NATIVE_AUDIT_LLM_API_KEY, unpriced fallback pricing unchanged. Live scan pending Daniel exporting the key. 348 tests. Committed bf660b1.

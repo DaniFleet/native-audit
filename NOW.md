@@ -12,9 +12,9 @@ M-04 (resume, unique finding ids, `native-audit resume`) passed review
 committed `c0f3b41`: module, CLI wiring and live evidence on the
 finding, plus M-06 (session import, memory-only and redacted) is committed `8a0b01d`
 after three review rounds, and M-07 (SARIF) passed review round 5 (PASS WITH FINDINGS) and is committed
-`b728dc9`, and M-08 (CDP bridge) is committed `7ab77ca`: 344 tests.
+`b728dc9`, and M-08 (CDP bridge) is committed `7ab77ca` (344 tests), and M-09 (opencode-go provider, `muse-ember-1.1-free` default) is committed `bf660b1`: 348 tests.
 
-Next action: create a remote and publish when Daniel says go. Prompt portability beyond the default model remains the known unproven edge.
+Next action: publish when Daniel says go (no remote yet). Live-proof opencode-go by exporting NATIVE_AUDIT_LLM_API_KEY and scanning lab-target; portability still proven only on gpt-oss-120b.
 
 Nothing is pending a commit.
 
@@ -154,7 +154,7 @@ Nothing is pending a commit.
   local; `NATIVE_AUDIT_LLM_PROVIDER` cannot select a hosted model, and a hosted run prints one
   egress line (host, files, characters, no code) before the first model call (SPEC §8). The scan
   reads `*.py` under `--repo` only; secrets inside `.py` would still be excerpted.
-- Prompt portability is unproven beyond `openai/gpt-oss-120b`; excerpts are 90 lines/6 KB and may
+- Prompt portability proven only on `openai/gpt-oss-120b` (Groq live); `opencode-go` wired in M-09, live scan pending key export; excerpts are 90 lines/6 KB and may
   miss cross-file middleware.
 - CDP entry path: a scan navigates to the typed `--url` path; a resume re-navigates to the origin
   root (the entry path is not persisted). Discovery settles 1 s after load for late fetches.
